@@ -1,4 +1,6 @@
-# Exclusiones para /home/lapi/Projects
+# Exclusiones para el directorio sincronizado (sync_dir en ~/.claude-sync/config).
+# Para personalizarlas sin tocar el repo, copia este archivo a
+# ~/.claude-sync/exclude-projects.txt: si existe, se usa ese.
 # Todo lo que se puede regenerar o es propio de la maquina.
 
 # --- dependencias / entornos ---
@@ -28,8 +30,8 @@ target/
 *.egg-info/
 
 # --- git: se sincroniza el arbol de trabajo, no los internos del repo ---
-# (hoy ningun proyecto es repo git; si maneja uno, mejor usar git push/pull
-#  para ese proyecto y dejar que esta linea evite mezclar objetos)
+# (los repos git se sincronizan mejor con git push/pull; esta linea evita
+#  mezclar objetos de dos clones distintos)
 .git/
 
 # --- temporales y basura ---

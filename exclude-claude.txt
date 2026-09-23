@@ -1,4 +1,6 @@
 # Exclusiones para ~/.claude
+# Para personalizarlas sin tocar el repo, copia este archivo a
+# ~/.claude-sync/exclude-claude.txt: si existe, se usa ese.
 #
 # Criterio: se sincroniza todo lo que es "tu entorno de trabajo" (config,
 # transcripts de sesion, memoria, planes, agentes, comandos, skills) y se deja

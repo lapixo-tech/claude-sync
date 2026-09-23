@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# claude-sync — Sincronizacion bidireccional de /home/lapi/Projects y la
-# configuracion de Claude Code entre KTULU (WSL2) y tux-alatini (notebook).
+# claude-sync — Sincronizacion bidireccional de un directorio de trabajo y de
+# la configuracion de Claude Code entre dos equipos Linux, via rsync sobre SSH.
 #
 # Estrategia: "union merge, gana el mas nuevo".
 #   - Se corre rsync --update en las dos direcciones.
@@ -12,16 +12,15 @@
 #   - Todo archivo que se sobrescribe queda respaldado en
 #     ~/.claude-sync/conflicts/<fecha>/ del equipo que lo recibio.
 #
-# Se puede ejecutar desde cualquiera de los dos equipos: detecta el hostname
-# y resuelve solo cual es el peer y por que puerto llegarle.
-#
-# La IP del peer se puede pasar en la linea de comando; se recuerda en
-# ~/.claude-sync/peer junto con el hostname que respondio, y las corridas
-# siguientes la reutilizan y verifican que del otro lado siga el mismo equipo.
+# Lo propio de cada instalacion (directorio, IP del otro equipo, usuario) vive
+# en ~/.claude-sync/config: se genera con `claude-sync --init`, se consulta con
+# `claude-sync --config` y los cambios por linea de comando quedan recordados.
+# En cada corrida se verifica, por hostname, que del otro lado siga el mismo
+# equipo que la vez anterior.
 #
 set -uo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # Los archivos de exclusion viven al lado del script REAL. Como se invoca por
 # el symlink ~/.local/bin/claude-sync, hay que resolverlo antes de sacar el
@@ -32,13 +31,12 @@ while [[ -L "$SELF" ]]; do
   [[ "$_link" == /* ]] && SELF="$_link" || SELF="$(dirname -- "$SELF")/$_link"
 done
 SCRIPT_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"
-STATE_DIR="$HOME/.claude-sync"
+STATE_DIR="${CLAUDE_SYNC_HOME:-$HOME/.claude-sync}"
 LOG_DIR="$STATE_DIR/logs"
 LOCK_FILE="$STATE_DIR/lock"
-REMOTE_LOCK="\$HOME/.claude-sync/lock.remote"
 CONFIG_FILE="$STATE_DIR/config"
-PEER_STATE="$STATE_DIR/peer"
 TS="$(date +%Y%m%d-%H%M%S)"
+ME_USER="${USER:-$(id -un)}"
 
 # ---------------------------------------------------------------- opciones --
 DRY_RUN=0
@@ -50,57 +48,69 @@ DO_PULL=1
 ASSUME_YES=0
 CLI_TARGET=""
 CLI_PORT=""
+CLI_DIR=""
+CLI_USER=""
 FORGET=0
+SHOW=0
+INIT=0
 
 usage() {
   cat <<'EOF'
-claude-sync — sincroniza Projects y la config de Claude Code entre los dos equipos.
+claude-sync — sincroniza un directorio de trabajo y la config de Claude Code
+entre dos equipos Linux (rsync sobre SSH, gana el archivo mas nuevo).
 
 USO
   claude-sync [opciones] [IP[:PUERTO]]
 
-DESTINO
-  Si se indica IP, se usa esa y queda recordada para las proximas corridas.
-  Si no, se usa la ultima IP que funciono; si nunca se indico ninguna, la
-  predeterminada segun el hostname de este equipo.
-  Cada corrida verifica que el equipo que responde sea el mismo de la vez
-  anterior (por hostname): si cambio, aborta antes de tocar nada.
+CONFIGURACION  (queda guardada en ~/.claude-sync/config)
+      --init           Asistente de configuracion inicial; termina con una
+                       simulacion de la primera sincronizacion.
+      --config         Muestra la configuracion vigente y sale (alias: --show).
+  -d, --dir DIR        Directorio a sincronizar (queda recordado).
+  -t, --to IP[:PUERTO] Otro equipo; igual que pasar la IP como argumento.
+  -p, --port PUERTO    Puerto SSH del otro equipo.
+  -u, --user USUARIO   Usuario SSH en el otro equipo (por defecto, el actual).
+      --forget         Olvida el equipo recordado.
 
-  -t, --to IP[:PUERTO] Igual que pasar la IP como argumento.
-  -p, --port PUERTO    Puerto SSH del peer (tambien queda recordado).
-      --forget         Olvida la IP recordada y vuelve a la predeterminada.
-      --show           Muestra el destino recordado y sale.
+  El destino indicado por comando se usa y queda recordado; sin indicarlo se
+  usa el ultimo que funciono. Cada corrida verifica que el equipo que responde
+  sea el mismo de la vez anterior (por hostname): si cambio, aborta antes de
+  tocar nada.
 
-OPCIONES
-  -n, --dry-run        Simula: muestra que se transferiria sin tocar nada.
+OPCIONES DE CORRIDA
+  -n, --dry-run        Simula: muestra la configuracion y que se transferiria.
   -v, --verbose        Detalle archivo por archivo.
-      --projects       Sincroniza solo /home/lapi/Projects.
+      --projects       Sincroniza solo el directorio configurado.
       --claude         Sincroniza solo la config/sesiones de Claude (~/.claude).
-      --push           Solo subir (este equipo -> peer).
-      --pull           Solo bajar (peer -> este equipo).
+      --push           Solo subir (este equipo -> otro).
+      --pull           Solo bajar (otro equipo -> este).
   -y, --yes            No preguntar nada (para cron / scripts).
   -h, --help           Esta ayuda.
 
 EJEMPLOS
-  claude-sync -n            # ver que pasaria, sin cambiar nada  (recomendado la 1ra vez)
-  claude-sync               # sincronizacion completa en ambos sentidos
-  claude-sync --projects -v # solo archivos de trabajo, con detalle
-  claude-sync 10.65.20.57   # sincronizar con el peer en otra IP (queda recordada)
-  claude-sync 10.65.20.10:2222 -n
+  claude-sync --init                           # primera vez
+  claude-sync --dir ~/Projects 192.168.1.20 -n # idem, sin asistente
+  claude-sync -n                               # ver config y que pasaria
+  claude-sync                                  # sincronizacion completa
+  claude-sync 192.168.1.35                     # el otro equipo cambio de IP
 EOF
 }
 
-SHOW=0
+need_arg() { [[ $2 -ge 2 ]] || { echo "$1 requiere $3" >&2; exit 2; }; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -t|--to)       [[ $# -ge 2 ]] || { echo "$1 requiere una IP" >&2; exit 2; }
-                   CLI_TARGET="$2"; shift ;;
+    --init)        INIT=1 ;;
+    --config|--show) SHOW=1 ;;
+    -d|--dir)      need_arg "$1" $# "un directorio"; CLI_DIR="$2"; shift ;;
+    --dir=*)       CLI_DIR="${1#*=}" ;;
+    -t|--to)       need_arg "$1" $# "una IP"; CLI_TARGET="$2"; shift ;;
     --to=*)        CLI_TARGET="${1#*=}" ;;
-    -p|--port)     [[ $# -ge 2 ]] || { echo "$1 requiere un puerto" >&2; exit 2; }
-                   CLI_PORT="$2"; shift ;;
+    -p|--port)     need_arg "$1" $# "un puerto"; CLI_PORT="$2"; shift ;;
     --port=*)      CLI_PORT="${1#*=}" ;;
+    -u|--user)     need_arg "$1" $# "un usuario"; CLI_USER="$2"; shift ;;
+    --user=*)      CLI_USER="${1#*=}" ;;
     --forget)      FORGET=1 ;;
-    --show)        SHOW=1 ;;
     -n|--dry-run)  DRY_RUN=1 ;;
     -v|--verbose)  VERBOSE=1 ;;
     --projects)    DO_CLAUDE=0 ;;
@@ -127,55 +137,9 @@ ok()   { echo "  ${C_G}ok${C_0}   $*"; }
 warn() { echo "  ${C_Y}warn${C_0} $*"; }
 die()  { echo "${C_R}error:${C_0} $*" >&2; exit 1; }
 
-# ------------------------------------------------------- resolucion del peer --
-# Clave = hostname de ESTE equipo. Valor = como llegar al OTRO.
-ME="$(hostname -s | tr '[:upper:]' '[:lower:]')"
-
-case "$ME" in
-  ktulu)        PEER_LABEL="tux-alatini"; PEER_SSH_HOST="10.65.20.101"; PEER_SSH_PORT="22"   ;;
-  tux-alatini)  PEER_LABEL="KTULU";       PEER_SSH_HOST="10.65.20.10";  PEER_SSH_PORT="2222" ;;
-  *)            PEER_LABEL=""; PEER_SSH_HOST=""; PEER_SSH_PORT="" ;;
-esac
-
-# ~/.claude-sync/config puede pisar cualquiera de esos valores.
-# shellcheck source=/dev/null
-[[ -f "$CONFIG_FILE" ]] && source "$CONFIG_FILE"
-
-mkdir -p "$STATE_DIR" "$LOG_DIR"
-
-# ---------------------------------------------------- destino recordado --
-# ~/.claude-sync/peer guarda el ultimo destino que funciono y el hostname que
-# respondio. Se lee con un parser propio (no con source) para que un valor
-# raro nunca se ejecute. Es estado de cada equipo: no se sincroniza.
-LAST_HOST=""; LAST_PORT=""; LAST_NAME=""; LAST_OK=""
-if [[ -f "$PEER_STATE" ]]; then
-  while IFS='=' read -r k v; do
-    case "$k" in
-      host) LAST_HOST="$v" ;;
-      port) LAST_PORT="$v" ;;
-      name) LAST_NAME="$v" ;;
-      ok)   LAST_OK="$v" ;;
-    esac
-  done < "$PEER_STATE"
-fi
-
-if [[ $FORGET -eq 1 ]]; then
-  rm -f "$PEER_STATE"
-  LAST_HOST=""; LAST_PORT=""; LAST_NAME=""; LAST_OK=""
-  echo "destino recordado borrado; se vuelve a ${PEER_SSH_HOST:-<ninguno>}:${PEER_SSH_PORT:-22}"
-fi
-
-if [[ $SHOW -eq 1 ]]; then
-  if [[ -n "$LAST_HOST" ]]; then
-    echo "destino recordado: $LAST_HOST:$LAST_PORT  (${LAST_NAME:-?}, ultima vez ${LAST_OK:-?})"
-  else
-    echo "sin destino recordado; se usaria ${PEER_SSH_HOST:-<ninguno>}:${PEER_SSH_PORT:-22} (segun hostname)"
-  fi
-  exit 0
-fi
-
+# -------------------------------------------------------------- validacion --
 valid_host() {
-  local h="$1" o
+  local h="$1" o x
   if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     IFS=. read -r -a o <<< "$h"
     for x in "${o[@]}"; do (( 10#$x <= 255 )) || return 1; done
@@ -185,35 +149,292 @@ valid_host() {
   [[ "$h" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
 }
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_user() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\$?$ ]]; }
 
-# Prioridad: linea de comando > ultimo destino que funciono > config/hostname.
-EXPLICIT=0
+# parse_target IP[:PUERTO] -> T_HOST, T_PORT (vacio si no se indico)
+parse_target() {
+  T_HOST="$1"; T_PORT=""
+  if [[ "$1" == *:* ]]; then
+    T_HOST="${1%:*}"; T_PORT="${1##*:}"
+    valid_port "$T_PORT" || die "puerto invalido: '$T_PORT'"
+  fi
+  valid_host "$T_HOST" || die "'$T_HOST' no es una IP ni un nombre de host valido"
+}
+
+# Ruta absoluta y normalizada, aceptando ~ (no hace falta que exista).
+abs_path() {
+  local p="$1"
+  [[ "$p" == "~" ]] && p="$HOME"
+  [[ "$p" == "~/"* ]] && p="$HOME/${p#\~/}"
+  realpath -m -- "$p"
+}
+tilde() { local p="$1"; [[ "$p" == "$HOME" || "$p" == "$HOME/"* ]] && p="~${p#"$HOME"}"; echo "$p"; }
+
+# Ruta en el otro equipo: lo que esta bajo $HOME se expresa relativo a su home
+# (rsync lo resuelve asi), de modo que funciona aunque el usuario se llame
+# distinto en cada equipo. Lo demas va con la misma ruta absoluta.
+remote_path() { [[ "$1" == "$HOME/"* ]] && echo "${1#"$HOME"/}" || echo "$1"; }
+show_remote() { [[ "$1" == /* ]] && echo "$1" || echo "~/$1"; }
+# ... y la misma ruta, citada para usarla dentro de un comando remoto.
+q_remote() { [[ "$1" == /* ]] && printf '%q' "$1" || printf '"$HOME"/%q' "$1"; }
+
+check_sync_dir() {
+  local d="$1" other
+  [[ "$d" != *$'\n'* ]] || die "el directorio no puede contener saltos de linea"
+  [[ "$d" != "/" && "$d" != "$HOME" ]] \
+    || die "no se puede sincronizar '$d' entero: elegi un subdirectorio (ej. ~/Projects)"
+  [[ -d "$d" ]] || die "no existe el directorio '$d'"
+  for other in "$CLAUDE_DIR" "$STATE_DIR"; do
+    if [[ "$d" == "$other" || "$d/" == "$other/"* || "$other/" == "$d/"* ]]; then
+      die "'$(tilde "$d")' se superpone con $(tilde "$other"), que se maneja aparte"
+    fi
+  done
+}
+
+# ------------------------------------------------------------ configuracion --
+# ~/.claude-sync/config es clave=valor. Se lee con un parser propio (no con
+# source) para que un valor raro nunca se ejecute. Es estado de cada equipo:
+# no se sincroniza.
+CFG_KEYS=(sync_dir peer_dir claude_dir sync_claude peer_user peer_host peer_port peer_name peer_ok)
+declare -A CFG=()
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+load_config() {
+  local k v
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[a-z_]+$ ]] && CFG[$k]="$v"
+  done < "$CONFIG_FILE"
+}
+
+save_config() {
+  local k
+  {
+    echo "# claude-sync — configuracion de este equipo (clave=valor)."
+    echo "# Se genera con 'claude-sync --init' y se puede editar a mano."
+    echo "# Configuracion vigente: claude-sync --config"
+    for k in "${CFG_KEYS[@]}"; do
+      [[ -n "${CFG[$k]:-}" ]] && printf '%s=%s\n' "$k" "${CFG[$k]}"
+    done
+  } > "$CONFIG_FILE.tmp" && mv -f "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+}
+
+# Versiones anteriores: v1.0 tenia un config en sintaxis bash que se leia con
+# source; v1.1 guardaba el ultimo destino en ~/.claude-sync/peer. Ambas usaban
+# ~/Projects fijo. Se pasan al formato nuevo y los originales quedan como *.v1.
+migrate_legacy() {
+  local migrated=0 k v
+  if [[ -f "$CONFIG_FILE" ]] && grep -qE '^[[:space:]]*(export[[:space:]]+)?[A-Z_]+=' "$CONFIG_FILE"; then
+    while IFS='=' read -r k v; do
+      k="${k#export }"; k="${k//[[:space:]]/}"
+      v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+      case "$k" in
+        PEER_SSH_HOST) CFG[peer_host]="$v" ;;
+        PEER_SSH_PORT) CFG[peer_port]="$v" ;;
+        PEER_USER)     CFG[peer_user]="$v" ;;
+      esac
+    done < "$CONFIG_FILE"
+    mv -f "$CONFIG_FILE" "$CONFIG_FILE.v1"; migrated=1
+  fi
+  if [[ -f "$STATE_DIR/peer" ]]; then
+    while IFS='=' read -r k v; do
+      case "$k" in
+        host) CFG[peer_host]="$v" ;;
+        port) CFG[peer_port]="$v" ;;
+        name) CFG[peer_name]="$v" ;;
+        ok)   CFG[peer_ok]="$v" ;;
+      esac
+    done < "$STATE_DIR/peer"
+    mv -f "$STATE_DIR/peer" "$STATE_DIR/peer.v1"; migrated=1
+  fi
+  if (( migrated )); then
+    [[ -z "${CFG[sync_dir]:-}" && -d "$HOME/Projects" ]] && CFG[sync_dir]="$HOME/Projects"
+    save_config
+    echo "configuracion de una version anterior migrada a $(tilde "$CONFIG_FILE")" >&2
+  fi
+}
+
+load_config
+migrate_legacy
+CLAUDE_DIR="$(abs_path "${CFG[claude_dir]:-$HOME/.claude}")"
+
+# El destino por comando se valida una sola vez, antes de resolver.
+CLI_HOST=""
 if [[ -n "$CLI_TARGET" ]]; then
-  EXPLICIT=1
-  if [[ "$CLI_TARGET" == *:* ]]; then
+  parse_target "$CLI_TARGET"
+  if [[ -n "$T_PORT" ]]; then
     [[ -z "$CLI_PORT" ]] || die "el puerto se indico dos veces ('$CLI_TARGET' y --port $CLI_PORT)"
-    CLI_PORT="${CLI_TARGET##*:}"
-    CLI_TARGET="${CLI_TARGET%:*}"
+    CLI_PORT="$T_PORT"
   fi
-  valid_host "$CLI_TARGET" || die "'$CLI_TARGET' no es una IP ni un nombre de host valido"
-  # Misma IP que la recordada sin puerto explicito: se conserva el puerto recordado.
-  if [[ -z "$CLI_PORT" && "$CLI_TARGET" == "$LAST_HOST" && -n "$LAST_PORT" ]]; then
-    CLI_PORT="$LAST_PORT"
-  fi
-  PEER_SSH_HOST="$CLI_TARGET"
-  PEER_SSH_PORT="${CLI_PORT:-${PEER_SSH_PORT:-22}}"
-elif [[ -n "$LAST_HOST" ]]; then
-  PEER_SSH_HOST="$LAST_HOST"
-  PEER_SSH_PORT="${CLI_PORT:-${LAST_PORT:-22}}"
-else
-  PEER_SSH_PORT="${CLI_PORT:-${PEER_SSH_PORT:-22}}"
+  CLI_HOST="$T_HOST"
 fi
-[[ -n "$CLI_PORT" ]] && EXPLICIT=1
-valid_port "$PEER_SSH_PORT" || die "puerto invalido: '$PEER_SSH_PORT'"
+[[ -z "$CLI_PORT" ]] || valid_port "$CLI_PORT" || die "puerto invalido: '$CLI_PORT'"
+[[ -z "$CLI_USER" ]] || valid_user "$CLI_USER" || die "usuario invalido: '$CLI_USER'"
 
-PEER_USER="${PEER_USER:-lapi}"
-[[ -n "$PEER_SSH_HOST" ]] || die "hostname '$ME' desconocido. Indica la IP del peer: claude-sync <IP>"
-[[ -n "$PEER_LABEL" ]] || PEER_LABEL="${LAST_NAME:-$PEER_SSH_HOST}"
+if [[ $FORGET -eq 1 ]]; then
+  unset 'CFG[peer_host]' 'CFG[peer_port]' 'CFG[peer_name]' 'CFG[peer_ok]'
+  save_config
+  echo "equipo recordado borrado"
+  [[ -n "$CLI_HOST" || $INIT -eq 1 ]] || exit 0
+fi
+
+# ---------------------------------------------------- configuracion vigente --
+# Combina config + linea de comando y anota de donde sale cada valor.
+resolve() {
+  SYNC_DIR="${CFG[sync_dir]:-}"; SRC_DIR="config"
+  if [[ -n "$CLI_DIR" ]]; then SYNC_DIR="$(abs_path "$CLI_DIR")"; SRC_DIR="comando"; fi
+  [[ -n "$SYNC_DIR" ]] || SRC_DIR=""
+
+  case "${CFG[sync_claude]:-yes}" in no|n|false|0) SYNC_CLAUDE=0 ;; *) SYNC_CLAUDE=1 ;; esac
+
+  if [[ -n "${CFG[peer_dir]:-}" ]]; then
+    REMOTE_DIR="${CFG[peer_dir]#\~/}"; SRC_RDIR="config"
+  else
+    REMOTE_DIR="$(remote_path "$SYNC_DIR")"; SRC_RDIR="misma ruta"
+  fi
+  REMOTE_CLAUDE="$(remote_path "$CLAUDE_DIR")"
+
+  PEER_USER="${CFG[peer_user]:-$ME_USER}"; SRC_USER="config"
+  [[ -n "${CFG[peer_user]:-}" ]] || SRC_USER="usuario actual"
+  if [[ -n "$CLI_USER" ]]; then PEER_USER="$CLI_USER"; SRC_USER="comando"; fi
+
+  LAST_HOST="${CFG[peer_host]:-}"; LAST_PORT="${CFG[peer_port]:-}"
+  LAST_NAME="${CFG[peer_name]:-}"; LAST_OK="${CFG[peer_ok]:-}"
+  EXPLICIT=$INIT
+  if [[ -n "$CLI_HOST" ]]; then
+    PEER_SSH_HOST="$CLI_HOST"; SRC_PEER="comando"; EXPLICIT=1
+    # Misma IP que la recordada sin puerto: se conserva el puerto recordado.
+    if   [[ -n "$CLI_PORT" ]]; then PEER_SSH_PORT="$CLI_PORT"
+    elif [[ "$CLI_HOST" == "$LAST_HOST" && -n "$LAST_PORT" ]]; then PEER_SSH_PORT="$LAST_PORT"
+    else PEER_SSH_PORT=22
+    fi
+  else
+    PEER_SSH_HOST="$LAST_HOST"; SRC_PEER="config"
+    PEER_SSH_PORT="${CLI_PORT:-${LAST_PORT:-22}}"
+    [[ -n "$CLI_PORT" ]] && { EXPLICIT=1; SRC_PEER="config, puerto por comando"; }
+  fi
+  if [[ -n "$LAST_NAME" && "$PEER_SSH_HOST" == "$LAST_HOST" ]]; then
+    PEER_LABEL="$LAST_NAME"
+  else
+    PEER_LABEL="$PEER_SSH_HOST"
+  fi
+
+  EXCL_DIR="$STATE_DIR/exclude-projects.txt";  [[ -r "$EXCL_DIR" ]]    || EXCL_DIR="$SCRIPT_DIR/exclude-projects.txt"
+  EXCL_CLAUDE="$STATE_DIR/exclude-claude.txt"; [[ -r "$EXCL_CLAUDE" ]] || EXCL_CLAUDE="$SCRIPT_DIR/exclude-claude.txt"
+}
+
+print_config() {
+  local dir_txt peer_txt seen sentido
+  row() { printf '  %-15s %-40s %s\n' "$1" "$2" "${3:+${C_D}$3${C_0}}"; }
+  dir_txt="${SYNC_DIR:+$(tilde "$SYNC_DIR")}"
+  peer_txt="${PEER_SSH_HOST:+$PEER_USER@$PEER_SSH_HOST:$PEER_SSH_PORT}"
+  if   [[ $DO_PUSH -eq 1 && $DO_PULL -eq 1 ]]; then sentido="ambos"
+  elif [[ $DO_PUSH -eq 1 ]]; then sentido="solo subir"
+  else sentido="solo bajar"
+  fi
+  if   [[ -z "$LAST_NAME" ]];                 then seen="(se registra en la primera conexion)"
+  elif [[ "$PEER_SSH_HOST" != "$LAST_HOST" ]]; then seen="$LAST_NAME  (en $LAST_HOST; se valida el nuevo)"
+  else seen="$LAST_NAME"
+  fi
+
+  say "Configuracion vigente  ${C_D}$(tilde "$CONFIG_FILE")${C_0}"
+  row "este equipo"   "$ME  (usuario $ME_USER)"
+  row "directorio"    "${dir_txt:-(sin configurar)}" "$SRC_DIR"
+  [[ -n "$SYNC_DIR" ]] && row "  en el otro"  "$(show_remote "$REMOTE_DIR")" "$SRC_RDIR"
+  if [[ $SYNC_CLAUDE -eq 1 ]]; then
+    row "Claude Code" "$(tilde "$CLAUDE_DIR")" "se sincroniza"
+    row "  en el otro" "$(show_remote "$REMOTE_CLAUDE")"
+  else
+    row "Claude Code" "no se sincroniza" "config"
+  fi
+  row "otro equipo"   "${peer_txt:-(sin configurar)}" "${PEER_SSH_HOST:+$SRC_PEER}"
+  row "  identidad"   "$seen" "${LAST_OK:+validado $LAST_OK}"
+  row "exclusiones"   "$(tilde "$EXCL_DIR")"
+  [[ $SYNC_CLAUDE -eq 1 ]] && row "" "$(tilde "$EXCL_CLAUDE")"
+  row "sentido"       "$sentido"
+}
+
+# ---------------------------------------------------------------- --init --
+ask() {  # ask <variable> <pregunta> <valor propuesto>
+  local __v
+  read -r -e -p "  $2 " -i "$3" __v || die "cancelado"
+  printf -v "$1" '%s' "$__v"
+}
+
+run_init() {
+  [[ -t 0 ]] || die "--init es interactivo. Sin terminal: claude-sync --dir DIR --to IP[:PUERTO] [--user USUARIO] -n"
+  local d t u c def_dir def_t def_c
+  say "Configuracion de claude-sync  ${C_D}$(tilde "$CONFIG_FILE")${C_0}"
+  echo "  ${C_D}Enter acepta lo propuesto. En el otro equipo se configura lo mismo, apuntando a este.${C_0}"
+
+  def_dir="${CLI_DIR:-${CFG[sync_dir]:-}}"
+  [[ -z "$def_dir" && -d "$HOME/Projects" ]] && def_dir="$HOME/Projects"
+  while :; do
+    ask d "Directorio a sincronizar:" "$(tilde "$def_dir")"
+    d="$(abs_path "$d")"
+    ( check_sync_dir "$d" ) && break
+  done
+
+  def_t="${CLI_TARGET:-${CFG[peer_host]:-}}"
+  if [[ -z "$CLI_TARGET" && -n "$def_t" && -n "${CFG[peer_port]:-}" && "${CFG[peer_port]}" != 22 ]]; then
+    def_t+=":${CFG[peer_port]}"
+  fi
+  while :; do
+    ask t "IP del otro equipo (IP o IP:PUERTO):" "$def_t"
+    ( parse_target "$t" ) && break
+  done
+  parse_target "$t"
+
+  while :; do
+    ask u "Usuario SSH en el otro equipo:" "${CLI_USER:-${CFG[peer_user]:-$ME_USER}}"
+    valid_user "$u" && break
+    echo "  ${C_R}usuario invalido${C_0}"
+  done
+
+  case "${CFG[sync_claude]:-yes}" in no|n|false|0) def_c="n" ;; *) def_c="s" ;; esac
+  ask c "Sincronizar tambien la config y sesiones de Claude Code ($(tilde "$CLAUDE_DIR"))? [s/n]:" "$def_c"
+
+  CFG[sync_dir]="$d"
+  CFG[peer_user]="$u"
+  [[ "$T_HOST" == "${CFG[peer_host]:-}" && -z "$T_PORT" ]] || CFG[peer_port]="${T_PORT:-22}"
+  CFG[peer_host]="$T_HOST"
+  [[ "$c" =~ ^[sSyY] ]] && CFG[sync_claude]="yes" || CFG[sync_claude]="no"
+  save_config
+  ok "guardado en $(tilde "$CONFIG_FILE")"
+  echo
+  # Lo que vino por comando ya quedo incorporado.
+  CLI_DIR=""; CLI_HOST=""; CLI_PORT=""; CLI_USER=""
+  DRY_RUN=1
+}
+
+# ------------------------------------------------------------ resolucion --
+ME="$( (hostname -s 2>/dev/null || uname -n) | cut -d. -f1 | tr '[:upper:]' '[:lower:]')"
+
+[[ $INIT -eq 1 ]] && run_init
+resolve
+
+if [[ $SHOW -eq 1 ]]; then
+  print_config
+  exit 0
+fi
+
+# Primera vez: sin directorio o sin equipo destino no hay nada que hacer.
+if [[ -z "$SYNC_DIR" || -z "$PEER_SSH_HOST" ]]; then
+  if [[ -t 0 && $ASSUME_YES -eq 0 ]]; then
+    echo "claude-sync todavia no esta configurado en este equipo."
+    INIT=1; run_init; resolve
+  else
+    die "falta configurar $([[ -z "$SYNC_DIR" ]] && echo "el directorio (--dir)")$([[ -z "$SYNC_DIR" && -z "$PEER_SSH_HOST" ]] && echo " y ")$([[ -z "$PEER_SSH_HOST" ]] && echo "el otro equipo (IP)"). Corre: claude-sync --init"
+  fi
+fi
+
+[[ $DO_CLAUDE -eq 1 && $SYNC_CLAUDE -eq 0 && $DO_PROJECTS -eq 0 ]] \
+  && die "la sincronizacion de Claude Code esta desactivada (sync_claude=no en $(tilde "$CONFIG_FILE"))"
+[[ $SYNC_CLAUDE -eq 1 ]] || DO_CLAUDE=0
+
+check_sync_dir "$SYNC_DIR"
+[[ $DO_CLAUDE -eq 0 || -d "$CLAUDE_DIR" ]] || die "no existe $CLAUDE_DIR"
 
 PEER="${PEER_USER}@${PEER_SSH_HOST}"
 SSH_OPTS=(-p "$PEER_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
@@ -223,29 +444,46 @@ LOG_FILE="$LOG_DIR/sync-$TS.log"
 
 # ------------------------------------------------------------------- preflight --
 say "claude-sync v$VERSION  ${C_D}${ME} <-> ${PEER_LABEL} (${PEER_SSH_HOST}:${PEER_SSH_PORT})${C_0}"
-[[ $DRY_RUN -eq 1 ]] && warn "modo simulacion (--dry-run): no se modifica ningun archivo"
+if [[ $DRY_RUN -eq 1 ]]; then
+  warn "modo simulacion (--dry-run): no se modifica ningun archivo"
+  print_config
+  say "Verificaciones"
+fi
 
 command -v rsync >/dev/null || die "rsync no esta instalado en este equipo"
 
-for f in "$SCRIPT_DIR/exclude-projects.txt" "$SCRIPT_DIR/exclude-claude.txt"; do
-  [[ -r "$f" ]] || die "no encuentro '$f'. El script se resolvio a $SCRIPT_DIR, que no parece ser ~/Projects/.sync"
+for f in "$EXCL_DIR" "$EXCL_CLAUDE"; do
+  [[ -r "$f" ]] || die "no encuentro '$f'. Deberia estar al lado del script ($SCRIPT_DIR) o en $STATE_DIR"
 done
 
-REMOTE_PROBE="$(rsh 'echo "HOST=$(hostname -s)"; command -v rsync >/dev/null && echo RSYNC=ok || echo RSYNC=no; echo NOW=$(date +%s); pgrep -x claude >/dev/null 2>&1 && echo CLAUDE=run || echo CLAUDE=idle; [ -f "$HOME/.claude-sync/lock.remote" ] && echo LOCK=yes || echo LOCK=no' 2>&1)" || {
+REMOTE_PROBE="$(rsh 'h=$(hostname -s 2>/dev/null || uname -n); echo "HOST=${h%%.*}"; echo "RHOME=$HOME"
+command -v rsync >/dev/null && echo RSYNC=ok || echo RSYNC=no
+command -v python3 >/dev/null && echo PY=ok || echo PY=no
+echo NOW=$(date +%s)
+pgrep -x claude >/dev/null 2>&1 && echo CLAUDE=run || echo CLAUDE=idle
+[ -f "$HOME/.claude-sync/lock.remote" ] && echo LOCK=yes || echo LOCK=no
+[ -d '"$(q_remote "$REMOTE_DIR")"' ] && echo RDIR=yes || echo RDIR=no
+[ -d '"$(q_remote "$REMOTE_CLAUDE")"' ] && echo RCLAUDE=yes || echo RCLAUDE=no' 2>&1)" || {
   echo "$REMOTE_PROBE" >&2
-  die "no se pudo conectar a $PEER (puerto $PEER_SSH_PORT). Verifica que el equipo este encendido y el sshd escuchando."
+  die "no se pudo conectar a $PEER (puerto $PEER_SSH_PORT). Verifica que el equipo este encendido, el sshd escuchando y tu clave SSH autorizada alla (ssh-copy-id -p $PEER_SSH_PORT $PEER)."
 }
-eval "$(echo "$REMOTE_PROBE" | grep -E '^(HOST|RSYNC|NOW|CLAUDE|LOCK)=')"
+R_HOST=""; R_RHOME=""; R_RSYNC=no; R_PY=no; R_NOW=0; R_CLAUDE=idle; R_LOCK=no; R_RDIR=no; R_RCLAUDE=no
+while IFS='=' read -r k v; do
+  case "$k" in
+    HOST|RHOME|RSYNC|PY|NOW|CLAUDE|LOCK|RDIR|RCLAUDE) printf -v "R_$k" '%s' "$v" ;;
+  esac
+done <<< "$REMOTE_PROBE"
 
-[[ "${RSYNC:-no}" == "ok" ]] || die "rsync no esta instalado en el peer ($PEER_LABEL)"
+[[ "$R_RSYNC" == "ok" ]] || die "rsync no esta instalado en el otro equipo ($PEER_LABEL)"
+[[ "$R_RHOME" == /* ]] || die "no se pudo determinar el HOME de $PEER_USER en el otro equipo"
 
 # ------------------------------------------ validacion de identidad del peer --
 # Con IPs por DHCP, la IP recordada puede terminar asignada a OTRO equipo que
 # tambien acepte la clave SSH. Sincronizar contra el equivocado mezclaria
 # arboles de trabajo, asi que se compara el hostname que responde con el
 # que respondio la ultima vez.
-REMOTE_NAME="$(printf '%s' "${HOST:-}" | tr '[:upper:]' '[:lower:]')"
-[[ -n "$REMOTE_NAME" ]] || die "el peer no informo su hostname"
+REMOTE_NAME="$(printf '%s' "$R_HOST" | tr '[:upper:]' '[:lower:]')"
+[[ "$REMOTE_NAME" =~ ^[a-z0-9._-]+$ ]] || die "el otro equipo no informo un hostname valido ('$R_HOST')"
 [[ "$REMOTE_NAME" != "$ME" ]] || die "$PEER_SSH_HOST:$PEER_SSH_PORT es este mismo equipo ($ME). Indica la IP del otro."
 
 if [[ -n "$LAST_NAME" && "$REMOTE_NAME" != "$LAST_NAME" ]]; then
@@ -253,35 +491,41 @@ if [[ -n "$LAST_NAME" && "$REMOTE_NAME" != "$LAST_NAME" ]]; then
     die "en $PEER_SSH_HOST:$PEER_SSH_PORT ahora responde '$REMOTE_NAME', pero la ultima vez era '$LAST_NAME'.
        Probablemente cambio la IP. Indica la correcta: claude-sync <IP>"
   fi
-  warn "el destino '$REMOTE_NAME' no es el peer de la ultima vez ('$LAST_NAME')"
+  warn "el destino '$REMOTE_NAME' no es el equipo de la ultima vez ('$LAST_NAME')"
   if [[ $ASSUME_YES -eq 0 && -t 0 ]]; then
-    read -r -p "  sincronizar con '$REMOTE_NAME' y recordarlo como nuevo peer? [s/N] " r
+    read -r -p "  sincronizar con '$REMOTE_NAME' y recordarlo como el otro equipo? [s/N] " r
     [[ "$r" =~ ^[sSyY]$ ]] || die "cancelado"
   fi
 fi
-PEER_LABEL="${HOST}"
+PEER_LABEL="$R_HOST"
 ok "conectado a $PEER_LABEL ($PEER_SSH_HOST:$PEER_SSH_PORT)"
 
 # Se recuerda apenas se valido la conexion (tambien en --dry-run): lo que
 # importa es que ese destino responde y es el equipo esperado.
-if [[ "$PEER_SSH_HOST" != "$LAST_HOST" || "$PEER_SSH_PORT" != "$LAST_PORT" || "$REMOTE_NAME" != "$LAST_NAME" ]]; then
-  [[ -n "$LAST_HOST" ]] && ok "nuevo destino recordado (antes: $LAST_HOST:$LAST_PORT)" \
-                        || ok "destino recordado para las proximas corridas"
+if [[ -n "$LAST_HOST" && ( "$PEER_SSH_HOST" != "$LAST_HOST" || "$PEER_SSH_PORT" != "$LAST_PORT" ) ]]; then
+  ok "nuevo destino recordado (antes: $LAST_HOST:$LAST_PORT)"
+elif [[ -z "$LAST_NAME" ]]; then
+  ok "equipo '$REMOTE_NAME' registrado; las proximas corridas verifican que sea el mismo"
 fi
-printf 'host=%s\nport=%s\nname=%s\nok=%s\n' \
-  "$PEER_SSH_HOST" "$PEER_SSH_PORT" "$REMOTE_NAME" "$(date '+%Y-%m-%d %H:%M')" > "$PEER_STATE.tmp" \
-  && mv -f "$PEER_STATE.tmp" "$PEER_STATE"
+[[ "$SYNC_DIR" != "${CFG[sync_dir]:-}" ]] && ok "directorio recordado: $(tilde "$SYNC_DIR")"
+CFG[sync_dir]="$SYNC_DIR"
+CFG[peer_user]="$PEER_USER"
+CFG[peer_host]="$PEER_SSH_HOST"
+CFG[peer_port]="$PEER_SSH_PORT"
+CFG[peer_name]="$REMOTE_NAME"
+CFG[peer_ok]="$(date '+%Y-%m-%d %H:%M')"
+save_config
 
 # Desfase de reloj: es LA condicion critica, porque "gana el mas nuevo" se
 # decide por mtime. Con relojes corridos se pisan versiones buenas.
-SKEW=$(( $(date +%s) - ${NOW:-0} ))
+SKEW=$(( $(date +%s) - ${R_NOW:-0} ))
 SKEW_ABS=${SKEW#-}
 if   (( SKEW_ABS > 120 )); then die "los relojes difieren en ${SKEW}s. Sincroniza la hora (timedatectl/NTP) antes de continuar."
 elif (( SKEW_ABS > 5 ));   then warn "desfase de reloj: ${SKEW}s (tolerable, pero conviene corregirlo)"
 else ok "relojes sincronizados (${SKEW}s de diferencia)"
 fi
 
-[[ "${LOCK:-no}" == "no" ]] || die "hay otra sincronizacion corriendo en $PEER_LABEL. Si quedo colgada, borra ~/.claude-sync/lock.remote alla."
+[[ "$R_LOCK" == "no" ]] || die "hay otra sincronizacion corriendo en $PEER_LABEL. Si quedo colgada, borra ~/.claude-sync/lock.remote alla."
 
 # ----------------------------------------------------------------- locking --
 exec 9>"$LOCK_FILE"
@@ -294,7 +538,7 @@ if [[ $DRY_RUN -eq 0 ]]; then
 fi
 
 # -------------------------------------------------- aviso de sesiones vivas --
-if [[ "${CLAUDE:-idle}" == "run" && $DO_CLAUDE -eq 1 && $DRY_RUN -eq 0 ]]; then
+if [[ "$R_CLAUDE" == "run" && $DO_CLAUDE -eq 1 && $DRY_RUN -eq 0 ]]; then
   warn "hay un Claude Code activo en $PEER_LABEL"
   warn "una sesion viva reescribe sus transcripts; podrian pisarse entre si"
   if [[ $ASSUME_YES -eq 0 && -t 0 ]]; then
@@ -306,12 +550,14 @@ fi
 # ------------------------------------------------------------------ rsync --
 TOTAL_UP=0; TOTAL_DOWN=0; FAILED=0
 
-# run_rsync <etiqueta> <origen> <destino> <archivo-de-exclusiones>
+# run_rsync <etiqueta> <origen> <destino> <archivo-de-exclusiones> <dir-de-respaldo>
+# El respaldo se escribe en el equipo que RECIBE, asi que su ruta depende del
+# sentido (el HOME puede ser distinto en cada equipo).
 # Deja la cantidad de archivos transferidos en RSYNC_COUNT (no la imprime,
 # para poder escribir mensajes en stdout sin ensuciar el valor de retorno).
 RSYNC_COUNT=0
 run_rsync() {
-  local label="$1" src="$2" dst="$3" excludes="$4"
+  local label="$1" src="$2" dst="$3" excludes="$4" backup_dir="$5"
   local out rc n
   RSYNC_COUNT=0
   local args=(
@@ -324,7 +570,7 @@ run_rsync() {
     --out-format='%n'
     --exclude-from="$excludes"
     --backup                # lo que se sobrescribe no se pierde
-    --backup-dir="$HOME/.claude-sync/conflicts/$TS"
+    --backup-dir="$backup_dir"
     -e "ssh ${SSH_OPTS[*]}"
   )
   [[ $DRY_RUN -eq 1 ]] && args+=(--dry-run)
@@ -365,27 +611,37 @@ run_rsync() {
   return 0
 }
 
+# sync_pair <titulo> <ruta-local> <ruta-remota> <exclusiones> <existe-en-remoto yes|no>
 sync_pair() {
-  local title="$1" local_path="$2" remote_path="$3" excludes="$4"
+  local title="$1" local_path="$2" remote_path="$3" excludes="$4" exists="$5"
+  local do_pull=$DO_PULL
   say "$title"
+  if [[ "$exists" != "yes" ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      warn "$(show_remote "$remote_path") no existe en $PEER_LABEL: se crearia al subir"
+      do_pull=0
+    else
+      rsh "mkdir -p $(q_remote "$remote_path")" \
+        || { echo "${C_R}  fallo${C_0} no se pudo crear $(show_remote "$remote_path") en $PEER_LABEL"; FAILED=1; return; }
+      ok "creado $(show_remote "$remote_path") en $PEER_LABEL"
+    fi
+  fi
   if [[ $DO_PUSH -eq 1 ]]; then
-    run_rsync "subida  ->$PEER_LABEL" "$local_path" "$PEER:$remote_path" "$excludes" \
+    run_rsync "subida  ->$PEER_LABEL" "$local_path/" "$PEER:$remote_path/" "$excludes" "$R_RHOME/.claude-sync/conflicts/$TS" \
       && TOTAL_UP=$((TOTAL_UP + RSYNC_COUNT))
   fi
-  if [[ $DO_PULL -eq 1 ]]; then
-    run_rsync "bajada  <-$PEER_LABEL" "$PEER:$remote_path" "$local_path" "$excludes" \
+  if [[ $do_pull -eq 1 ]]; then
+    run_rsync "bajada  <-$PEER_LABEL" "$PEER:$remote_path/" "$local_path/" "$excludes" "$STATE_DIR/conflicts/$TS" \
       && TOTAL_DOWN=$((TOTAL_DOWN + RSYNC_COUNT))
   fi
 }
 
 if [[ $DO_PROJECTS -eq 1 ]]; then
-  [[ -d "$HOME/Projects" ]] || die "no existe $HOME/Projects"
-  sync_pair "Projects" "$HOME/Projects/" "Projects/" "$SCRIPT_DIR/exclude-projects.txt"
+  sync_pair "Directorio $(tilde "$SYNC_DIR")" "$SYNC_DIR" "$REMOTE_DIR" "$EXCL_DIR" "$R_RDIR"
 fi
 
 if [[ $DO_CLAUDE -eq 1 ]]; then
-  [[ -d "$HOME/.claude" ]] || die "no existe $HOME/.claude"
-  sync_pair "Claude Code (config + sesiones)" "$HOME/.claude/" ".claude/" "$SCRIPT_DIR/exclude-claude.txt"
+  sync_pair "Claude Code (config + sesiones)" "$CLAUDE_DIR" "$REMOTE_CLAUDE" "$EXCL_CLAUDE" "$R_RCLAUDE"
 fi
 
 # --------------------------------------------------------- servidores MCP --
@@ -394,6 +650,9 @@ fi
 # tiempo. Solo se compara la clave mcpServers y se reporta la diferencia.
 if [[ $DO_CLAUDE -eq 1 ]]; then
   say "Servidores MCP"
+  if ! command -v python3 >/dev/null || [[ "$R_PY" != "ok" ]]; then
+    warn "se necesita python3 en ambos equipos para compararlos; se omite"
+  else
   LOCAL_MCP="$(python3 -c '
 import json,sys
 try:
@@ -432,6 +691,7 @@ for name in sorted(set(loc) & set(rem)):
 PYEOF
     warn "los MCP no se aplican solos a proposito: editarlos mientras Claude corre se pierde"
   fi
+  fi
 fi
 
 # ------------------------------------------------------------------ cierre --
@@ -444,7 +704,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
 else
   say "Listo: ${C_G}${TOTAL_UP}${C_0} subido(s), ${C_G}${TOTAL_DOWN}${C_0} bajado(s)"
 fi
-CONFLICT_DIR="$HOME/.claude-sync/conflicts/$TS"
+CONFLICT_DIR="$STATE_DIR/conflicts/$TS"
 if [[ -d "$CONFLICT_DIR" ]]; then
   warn "se sobrescribieron archivos; las versiones previas quedaron en $CONFLICT_DIR"
 fi

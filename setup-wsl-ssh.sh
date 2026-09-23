@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# PASO 1 (correr EN KTULU / WSL, una sola vez, pide sudo)
+# SOLO PARA WSL2 — PASO 1 (correr dentro de WSL, una sola vez, pide sudo)
 #
-# Levanta un sshd dentro de WSL en el puerto 2222 para que el notebook pueda
+# Levanta un sshd dentro de WSL en el puerto 2222 para que el otro equipo pueda
 # iniciar la sincronizacion. Se usa 2222 y no 22 para no chocar con el
 # OpenSSH Server que Windows pueda tener escuchando en el 22.
 #
@@ -22,7 +22,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 PermitRootLogin no
-AllowUsers lapi
+AllowUsers $(id -un)
 EOF
 
 echo "==> Habilitando el servicio"
