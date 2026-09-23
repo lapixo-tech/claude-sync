@@ -1,0 +1,49 @@
+# Exclusiones para ~/.claude
+#
+# Criterio: se sincroniza todo lo que es "tu entorno de trabajo" (config,
+# transcripts de sesion, memoria, planes, agentes, comandos, skills) y se deja
+# afuera lo que es propio de cada maquina, regenerable, o peligroso de pisar.
+#
+# SI se sincroniza (por no estar en esta lista):
+#   projects/    transcripts de sesion + memoria  -> permite /resume cruzado
+#   plans/       planes de plan mode
+#   agents/  commands/  skills/  hooks/           -> personalizaciones
+#   settings.json  settings.local.json  CLAUDE.md  keybindings.json
+
+# --- credenciales: cada equipo tiene su propio token OAuth ---
+# Pisarlo desloguea el otro equipo.
+.credentials.json
+
+# --- estado propio de la maquina o de la sesion en curso ---
+/sessions/
+/session-env/
+/shell-snapshots/
+/tasks/
+/ide/
+/statsig/
+/telemetry/
+/.last-cleanup
+/.last-update-result.json
+
+# --- historial de prompts: es un .jsonl al que ambos equipos hacen append.
+# Sincronizarlo con "gana el mas nuevo" perderia entradas del otro lado.
+/history.jsonl
+
+# --- caches y descargas regenerables (downloads solo son ~65 MB) ---
+/cache/
+/image-cache/
+/paste-cache/
+/file-history/
+/downloads/
+/uploads/
+/backups/
+
+# --- plugins: instalaciones locales atadas a ~/.claude.json ---
+# Se manejan mejor reinstalandolos en cada equipo.
+/plugins/
+
+# --- temporales ---
+*.lock
+*.sock
+*.pid
+*.tmp

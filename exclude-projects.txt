@@ -1,0 +1,46 @@
+# Exclusiones para /home/lapi/Projects
+# Todo lo que se puede regenerar o es propio de la maquina.
+
+# --- dependencias / entornos ---
+node_modules/
+.venv/
+venv/
+env/
+.direnv/
+vendor/
+.bundle/
+
+# --- cache de interpretes ---
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# --- artefactos de build ---
+dist/
+build/
+target/
+.next/
+.nuxt/
+.turbo/
+*.egg-info/
+
+# --- git: se sincroniza el arbol de trabajo, no los internos del repo ---
+# (hoy ningun proyecto es repo git; si maneja uno, mejor usar git push/pull
+#  para ese proyecto y dejar que esta linea evite mezclar objetos)
+.git/
+
+# --- temporales y basura ---
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.tmp
+*.log.gz
+core
+
+# --- el propio estado del sincronizador ---
+.sync/logs/
