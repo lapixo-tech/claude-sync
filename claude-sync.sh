@@ -10,7 +10,8 @@
 #     mtime mas reciente de cada archivo, sin importar donde se edito.
 #   - NO se propagan borrados (sin --delete): nunca se pierde informacion.
 #   - Todo archivo que se sobrescribe queda respaldado en
-#     ~/.claude-sync/conflicts/<fecha>/ del equipo que lo recibio.
+#     ~/.claude-sync/conflicts/<fecha>/ del equipo que lo recibio. Esos
+#     respaldos se borran pasados conflicts_days dias (configurable).
 #
 # Lo propio de cada instalacion (directorio, IP del otro equipo, usuario) vive
 # en ~/.claude-sync/config: se genera con `claude-sync --init`, se consulta con
@@ -20,7 +21,7 @@
 #
 set -uo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # Los archivos de exclusion viven al lado del script REAL. Como se invoca por
 # el symlink ~/.local/bin/claude-sync, hay que resolverlo antes de sacar el
@@ -50,6 +51,7 @@ CLI_TARGET=""
 CLI_PORT=""
 CLI_DIR=""
 CLI_USER=""
+CLI_DAYS=""
 FORGET=0
 SHOW=0
 INIT=0
@@ -70,6 +72,8 @@ CONFIGURACION  (queda guardada en ~/.claude-sync/config)
   -t, --to IP[:PUERTO] Otro equipo; igual que pasar la IP como argumento.
   -p, --port PUERTO    Puerto SSH del otro equipo.
   -u, --user USUARIO   Usuario SSH en el otro equipo (por defecto, el actual).
+      --keep-days DIAS Dias que se conservan los respaldos de archivos
+                       sobrescritos, en ambos equipos (0 = para siempre).
       --forget         Olvida el equipo recordado.
 
   El destino indicado por comando se usa y queda recordado; sin indicarlo se
@@ -110,6 +114,8 @@ while [[ $# -gt 0 ]]; do
     --port=*)      CLI_PORT="${1#*=}" ;;
     -u|--user)     need_arg "$1" $# "un usuario"; CLI_USER="$2"; shift ;;
     --user=*)      CLI_USER="${1#*=}" ;;
+    --keep-days)   need_arg "$1" $# "una cantidad de dias"; CLI_DAYS="$2"; shift ;;
+    --keep-days=*) CLI_DAYS="${1#*=}" ;;
     --forget)      FORGET=1 ;;
     -n|--dry-run)  DRY_RUN=1 ;;
     -v|--verbose)  VERBOSE=1 ;;
@@ -149,6 +155,7 @@ valid_host() {
   [[ "$h" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
 }
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_days() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 <= 36500 )); }
 valid_user() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\$?$ ]]; }
 
 # parse_target IP[:PUERTO] -> T_HOST, T_PORT (vacio si no se indico)
@@ -195,7 +202,7 @@ check_sync_dir() {
 # ~/.claude-sync/config es clave=valor. Se lee con un parser propio (no con
 # source) para que un valor raro nunca se ejecute. Es estado de cada equipo:
 # no se sincroniza.
-CFG_KEYS=(sync_dir peer_dir claude_dir sync_claude peer_user peer_host peer_port peer_name peer_ok)
+CFG_KEYS=(sync_dir peer_dir claude_dir sync_claude conflicts_days peer_user peer_host peer_port peer_name peer_ok)
 declare -A CFG=()
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
@@ -271,6 +278,7 @@ if [[ -n "$CLI_TARGET" ]]; then
 fi
 [[ -z "$CLI_PORT" ]] || valid_port "$CLI_PORT" || die "puerto invalido: '$CLI_PORT'"
 [[ -z "$CLI_USER" ]] || valid_user "$CLI_USER" || die "usuario invalido: '$CLI_USER'"
+[[ -z "$CLI_DAYS" ]] || valid_days "$CLI_DAYS" || die "--keep-days espera un numero de dias (0 = para siempre): '$CLI_DAYS'"
 
 if [[ $FORGET -eq 1 ]]; then
   unset 'CFG[peer_host]' 'CFG[peer_port]' 'CFG[peer_name]' 'CFG[peer_ok]'
@@ -278,6 +286,8 @@ if [[ $FORGET -eq 1 ]]; then
   echo "equipo recordado borrado"
   [[ -n "$CLI_HOST" || $INIT -eq 1 ]] || exit 0
 fi
+
+DEFAULT_KEEP_DAYS=30
 
 # ---------------------------------------------------- configuracion vigente --
 # Combina config + linea de comando y anota de donde sale cada valor.
@@ -287,6 +297,11 @@ resolve() {
   [[ -n "$SYNC_DIR" ]] || SRC_DIR=""
 
   case "${CFG[sync_claude]:-yes}" in no|n|false|0) SYNC_CLAUDE=0 ;; *) SYNC_CLAUDE=1 ;; esac
+
+  KEEP_DAYS="${CFG[conflicts_days]:-$DEFAULT_KEEP_DAYS}"; SRC_DAYS="config"
+  [[ -n "${CFG[conflicts_days]:-}" ]] || SRC_DAYS="predeterminado"
+  if [[ -n "$CLI_DAYS" ]]; then KEEP_DAYS="$((10#$CLI_DAYS))"; SRC_DAYS="comando"; fi
+  valid_days "$KEEP_DAYS" || die "conflicts_days invalido en $(tilde "$CONFIG_FILE"): '$KEEP_DAYS'"
 
   if [[ -n "${CFG[peer_dir]:-}" ]]; then
     REMOTE_DIR="${CFG[peer_dir]#\~/}"; SRC_RDIR="config"
@@ -352,6 +367,11 @@ print_config() {
   row "  identidad"   "$seen" "${LAST_OK:+validado $LAST_OK}"
   row "exclusiones"   "$(tilde "$EXCL_DIR")"
   [[ $SYNC_CLAUDE -eq 1 ]] && row "" "$(tilde "$EXCL_CLAUDE")"
+  if [[ "$KEEP_DAYS" -eq 0 ]]; then
+    row "respaldos"   "se conservan para siempre" "$SRC_DAYS"
+  else
+    row "respaldos"   "se borran a los $KEEP_DAYS dias" "$SRC_DAYS"
+  fi
   row "sentido"       "$sentido"
 }
 
@@ -395,16 +415,25 @@ run_init() {
   case "${CFG[sync_claude]:-yes}" in no|n|false|0) def_c="n" ;; *) def_c="s" ;; esac
   ask c "Sincronizar tambien la config y sesiones de Claude Code ($(tilde "$CLAUDE_DIR"))? [s/n]:" "$def_c"
 
+  local k
+  while :; do
+    ask k "Dias que se conservan los respaldos de archivos sobrescritos (0 = siempre):" \
+      "${CLI_DAYS:-${CFG[conflicts_days]:-$DEFAULT_KEEP_DAYS}}"
+    valid_days "$k" && break
+    echo "  ${C_R}tiene que ser un numero de dias${C_0}"
+  done
+
   CFG[sync_dir]="$d"
   CFG[peer_user]="$u"
   [[ "$T_HOST" == "${CFG[peer_host]:-}" && -z "$T_PORT" ]] || CFG[peer_port]="${T_PORT:-22}"
   CFG[peer_host]="$T_HOST"
   [[ "$c" =~ ^[sSyY] ]] && CFG[sync_claude]="yes" || CFG[sync_claude]="no"
+  CFG[conflicts_days]="$((10#$k))"
   save_config
   ok "guardado en $(tilde "$CONFIG_FILE")"
   echo
   # Lo que vino por comando ya quedo incorporado.
-  CLI_DIR=""; CLI_HOST=""; CLI_PORT=""; CLI_USER=""
+  CLI_DIR=""; CLI_HOST=""; CLI_PORT=""; CLI_USER=""; CLI_DAYS=""
   DRY_RUN=1
 }
 
@@ -514,6 +543,10 @@ CFG[peer_host]="$PEER_SSH_HOST"
 CFG[peer_port]="$PEER_SSH_PORT"
 CFG[peer_name]="$REMOTE_NAME"
 CFG[peer_ok]="$(date '+%Y-%m-%d %H:%M')"
+if [[ -n "$CLI_DAYS" && "$KEEP_DAYS" != "${CFG[conflicts_days]:-}" ]]; then
+  ok "retencion de respaldos recordada: $([[ "$KEEP_DAYS" -eq 0 ]] && echo "para siempre" || echo "$KEEP_DAYS dias")"
+  CFG[conflicts_days]="$KEEP_DAYS"
+fi
 save_config
 
 # Desfase de reloj: es LA condicion critica, porque "gana el mas nuevo" se
@@ -693,6 +726,50 @@ PYEOF
   fi
   fi
 fi
+
+# --------------------------------------------------- limpieza de respaldos --
+# Cada corrida puede dejar ~/.claude-sync/conflicts/<fecha>/ en los dos
+# equipos. Se borran las carpetas mas viejas que conflicts_days. La fecha se
+# toma del NOMBRE (YYYYmmdd-HHMMSS), no del mtime, que cambia al escribir.
+# Del otro lado manda su propio conflicts_days si lo tiene configurado; si no,
+# el de este equipo. El mismo codigo corre local y remoto (sh POSIX).
+PRUNE_SH='
+[ "$days" -gt 0 ] 2>/dev/null || { echo "PRUNE=off"; exit 0; }
+n=0; kb=0
+if [ -d "$dir" ] && limit=$(date -d "-$days days" +%Y%m%d-%H%M%S 2>/dev/null); then
+  for d in "$dir"/*; do
+    b=${d##*/}
+    case "$b" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) continue ;; esac
+    [ -d "$d" ] || continue
+    expr "$b" \< "$limit" >/dev/null || continue
+    s=$(du -sk "$d" 2>/dev/null | cut -f1); kb=$((kb + ${s:-0})); n=$((n + 1))
+    [ "$mode" = dry ] || rm -rf -- "$d"
+  done
+fi
+echo "PRUNE=$n $kb $days"'
+
+prune_report() {  # prune_report <donde> <salida de PRUNE_SH>
+  local line n kb d
+  line="$(printf '%s\n' "$2" | sed -n 's/^PRUNE=//p')"
+  [[ "$line" == off ]] && { echo "  ${C_D}--   $1: se conservan para siempre${C_0}"; return; }
+  read -r n kb d <<< "$line"
+  if [[ -z "$n" ]]; then warn "$1: no se pudo revisar"
+  elif [[ "$n" -eq 0 ]]; then echo "  ${C_D}--   $1: nada de mas de $d dias${C_0}"
+  elif [[ $DRY_RUN -eq 1 ]]; then ok "$1: se borrarian $n respaldo(s) de mas de $d dias ($(numfmt --to=iec $((kb * 1024))))"
+  else ok "$1: $n respaldo(s) de mas de $d dias borrado(s) ($(numfmt --to=iec $((kb * 1024))) liberados)"
+  fi
+}
+
+say "Respaldos de archivos sobrescritos"
+PRUNE_MODE=run; [[ $DRY_RUN -eq 1 ]] && PRUNE_MODE=dry
+prune_report "$ME" "$(dir="$STATE_DIR/conflicts" days="$KEEP_DAYS" mode="$PRUNE_MODE" sh -c "$PRUNE_SH")"
+# Va por stdin a `sh -s` para no depender del shell de login del otro lado
+# (en zsh, un glob sin resultados aborta el comando).
+prune_report "$PEER_LABEL" "$(printf '%s\n' \
+  'dir="$HOME/.claude-sync/conflicts"' \
+  "days=\$(sed -n 's/^conflicts_days=//p' \"\$HOME/.claude-sync/config\" 2>/dev/null)" \
+  "days=\${days:-$KEEP_DAYS}; mode=$PRUNE_MODE" \
+  "$PRUNE_SH" | rsh 'sh -s' 2>/dev/null)"
 
 # ------------------------------------------------------------------ cierre --
 # Conserva los ultimos 30 logs.

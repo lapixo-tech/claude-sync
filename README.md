@@ -47,6 +47,7 @@ El asistente pregunta:
 2. **IP del otro equipo**: `IP` o `IP:PUERTO`.
 3. **Usuario SSH** en el otro equipo: por defecto, el actual.
 4. Si también se sincroniza **Claude Code** (`~/.claude`).
+5. Cuántos **días se conservan los respaldos** de archivos sobrescritos.
 
 Guarda las respuestas y termina con una **simulación** de la primera
 sincronización: verifica la conexión y muestra qué se transferiría, sin copiar
@@ -83,6 +84,7 @@ claude-sync 192.168.1.35  # el otro equipo cambió de IP (queda recordada)
     identidad     tux-alatini                              validado 2026-09-23 09:24
   exclusiones     ~/Projects/.sync/exclude-projects.txt
                   ~/Projects/.sync/exclude-claude.txt
+  respaldos       se borran a los 30 dias                  predeterminado
   sentido         ambos
 ```
 
@@ -96,6 +98,7 @@ claude-sync 192.168.1.35  # el otro equipo cambió de IP (queda recordada)
 | `IP[:PUERTO]`, `-t`, `--to` | Otro equipo (queda recordado) |
 | `-p`, `--port` | Puerto SSH del otro equipo |
 | `-u`, `--user` | Usuario SSH del otro equipo |
+| `--keep-days DIAS` | Días que se conservan los respaldos (`0` = siempre); queda recordado |
 | `--forget` | Olvida el equipo recordado |
 | `-n`, `--dry-run` | Muestra la configuración y simula, no escribe |
 | `-v`, `--verbose` | Lista archivo por archivo |
@@ -115,6 +118,7 @@ Vive en `~/.claude-sync/config`, un archivo `clave=valor` que el script lee
 | `peer_dir` | Ruta en el otro equipo, si no es la misma | la misma ruta |
 | `sync_claude` | `yes` / `no` | `yes` |
 | `claude_dir` | Directorio de Claude Code | `~/.claude` |
+| `conflicts_days` | Días que se conservan los respaldos (`0` = para siempre) | `30` |
 | `peer_user` | Usuario SSH en el otro equipo | usuario actual |
 | `peer_host`, `peer_port` | Último destino que funcionó | — |
 | `peer_name`, `peer_ok` | Hostname validado y cuándo (lo escribe el script) | — |
@@ -165,6 +169,11 @@ equipos tienen la versión más reciente de cada archivo.
   próxima corrida. Para eliminarlo de verdad, borralo en los dos lados.
 - **Todo lo que se sobrescribe queda respaldado** en
   `~/.claude-sync/conflicts/<fecha>/` del equipo que recibió el cambio.
+  Esos respaldos se borran solos pasados `conflicts_days` días (30 por
+  defecto; `0` los conserva para siempre). La limpieza se hace en los dos
+  equipos en cada corrida: en el otro equipo manda su propio
+  `conflicts_days` si lo tiene configurado. Con `-n` se muestra qué se
+  borraría, sin borrar.
 - El script **aborta si los relojes difieren más de 120 s**, porque toda la
   lógica depende de `mtime`.
 
@@ -250,7 +259,7 @@ Estado en runtime (propio de cada equipo, no se sincroniza):
 ├── config             # configuración (claude-sync --config)
 ├── lock               # evita corridas simultáneas
 ├── logs/              # últimas 30 corridas
-└── conflicts/<fecha>/ # versiones sobrescritas, por si hay que recuperarlas
+└── conflicts/<fecha>/ # versiones sobrescritas; se borran a los conflicts_days días
 ```
 
 ## Problemas comunes
