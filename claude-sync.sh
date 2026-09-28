@@ -13,6 +13,10 @@
 #     ~/.claude-sync/conflicts/<fecha>/ del equipo que lo recibio. Esos
 #     respaldos se borran pasados conflicts_days dias (configurable).
 #
+# Claude Code puede tener varios perfiles (uno por cuenta, via CLAUDE_CONFIG_DIR):
+# cada uno se sincroniza SOLO con la misma carpeta en el otro equipo, nunca
+# entre si.
+#
 # Lo propio de cada instalacion (directorio, IP del otro equipo, usuario) vive
 # en ~/.claude-sync/config: se genera con `claude-sync --init`, se consulta con
 # `claude-sync --config` y los cambios por linea de comando quedan recordados.
@@ -21,7 +25,7 @@
 #
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 # Los archivos de exclusion viven al lado del script REAL. Como se invoca por
 # el symlink ~/.local/bin/claude-sync, hay que resolverlo antes de sacar el
@@ -52,6 +56,7 @@ CLI_PORT=""
 CLI_DIR=""
 CLI_USER=""
 CLI_DAYS=""
+CLI_PROFILES=""
 FORGET=0
 SHOW=0
 INIT=0
@@ -72,6 +77,8 @@ CONFIGURACION  (queda guardada en ~/.claude-sync/config)
   -t, --to IP[:PUERTO] Otro equipo; igual que pasar la IP como argumento.
   -p, --port PUERTO    Puerto SSH del otro equipo.
   -u, --user USUARIO   Usuario SSH en el otro equipo (por defecto, el actual).
+      --profiles LISTA Perfiles de Claude Code a sincronizar, separados por ':'
+                       (ej. ~/.claude:~/.claude-tux). Por defecto, ~/.claude.
       --keep-days DIAS Dias que se conservan los respaldos de archivos
                        sobrescritos, en ambos equipos (0 = para siempre).
       --forget         Olvida el equipo recordado.
@@ -85,7 +92,7 @@ OPCIONES DE CORRIDA
   -n, --dry-run        Simula: muestra la configuracion y que se transferiria.
   -v, --verbose        Detalle archivo por archivo.
       --projects       Sincroniza solo el directorio configurado.
-      --claude         Sincroniza solo la config/sesiones de Claude (~/.claude).
+      --claude         Sincroniza solo los perfiles de Claude Code.
       --push           Solo subir (este equipo -> otro).
       --pull           Solo bajar (otro equipo -> este).
   -y, --yes            No preguntar nada (para cron / scripts).
@@ -116,6 +123,8 @@ while [[ $# -gt 0 ]]; do
     --user=*)      CLI_USER="${1#*=}" ;;
     --keep-days)   need_arg "$1" $# "una cantidad de dias"; CLI_DAYS="$2"; shift ;;
     --keep-days=*) CLI_DAYS="${1#*=}" ;;
+    --profiles)    need_arg "$1" $# "una lista de carpetas"; CLI_PROFILES="$2"; shift ;;
+    --profiles=*)  CLI_PROFILES="${1#*=}" ;;
     --forget)      FORGET=1 ;;
     -n|--dry-run)  DRY_RUN=1 ;;
     -v|--verbose)  VERBOSE=1 ;;
@@ -191,18 +200,71 @@ check_sync_dir() {
   [[ "$d" != "/" && "$d" != "$HOME" ]] \
     || die "no se puede sincronizar '$d' entero: elegi un subdirectorio (ej. ~/Projects)"
   [[ -d "$d" ]] || die "no existe el directorio '$d'"
-  for other in "$CLAUDE_DIR" "$STATE_DIR"; do
+  for other in "${CLAUDE_DIRS[@]}" "$STATE_DIR"; do
     if [[ "$d" == "$other" || "$d/" == "$other/"* || "$other/" == "$d/"* ]]; then
       die "'$(tilde "$d")' se superpone con $(tilde "$other"), que se maneja aparte"
     fi
   done
 }
 
+# parse_profiles "a:b:c" -> PROFILES_OUT (rutas absolutas, sin repetir)
+parse_profiles() {
+  local list="$1" p a seen=":" _parts
+  PROFILES_OUT=()
+  IFS=: read -r -a _parts <<< "$list"
+  for p in "${_parts[@]}"; do
+    [[ -n "${p// /}" ]] || continue
+    a="$(abs_path "$p")"
+    [[ "$seen" == *":$a:"* ]] && continue
+    seen+="$a:"; PROFILES_OUT+=("$a")
+  done
+}
+
+check_profile() {
+  local d="$1" other
+  [[ "$d" != *$'\n'* && "$d" != *:* ]] || die "perfil invalido: '$d'"
+  [[ "$d" != "/" && "$d" != "$HOME" && "$d" != "$STATE_DIR" ]] || die "'$d' no puede ser un perfil de Claude Code"
+  [[ -d "$d" ]] || die "no existe el perfil '$(tilde "$d")'"
+  for other in "${CLAUDE_DIRS[@]}"; do
+    [[ "$other" == "$d" ]] && continue
+    if [[ "$d/" == "$other/"* || "$other/" == "$d/"* ]]; then
+      die "los perfiles $(tilde "$d") y $(tilde "$other") se superponen"
+    fi
+  done
+}
+
+# Candidatos para --init: ~/.claude, ~/.claude-* y $CLAUDE_CONFIG_DIR que
+# tengan algo propio de Claude Code. ~/.claude-sync es de esta herramienta.
+detect_profiles() {
+  local d out=()
+  for d in "$HOME/.claude" "$HOME"/.claude-* ${CLAUDE_CONFIG_DIR:+"$CLAUDE_CONFIG_DIR"}; do
+    [[ -d "$d" && "$(abs_path "$d")" != "$STATE_DIR" ]] || continue
+    [[ -e "$d/settings.json" || -e "$d/.credentials.json" || -d "$d/projects" ]] || continue
+    out+=("$(tilde "$(abs_path "$d")")")
+  done
+  (IFS=:; echo "${out[*]}")
+}
+
+# El perfil por defecto (~/.claude) guarda su estado en ~/.claude.json; con
+# CLAUDE_CONFIG_DIR, Claude Code lo guarda DENTRO de la carpeta del perfil.
+# Recibe una ruta local absoluta o una remota relativa al HOME.
+mcp_json_for() {
+  case "$1" in
+    "$HOME/.claude") echo "$HOME/.claude.json" ;;
+    .claude)         echo ".claude.json" ;;
+    *)               echo "$1/.claude.json" ;;
+  esac
+}
+# Como se invoca claude para ese perfil (para los comandos sugeridos).
+claude_cmd_for() {
+  [[ "$1" == "$HOME/.claude" ]] && echo "claude" || echo "CLAUDE_CONFIG_DIR=$(tilde "$1") claude"
+}
+
 # ------------------------------------------------------------ configuracion --
 # ~/.claude-sync/config es clave=valor. Se lee con un parser propio (no con
 # source) para que un valor raro nunca se ejecute. Es estado de cada equipo:
 # no se sincroniza.
-CFG_KEYS=(sync_dir peer_dir claude_dir sync_claude conflicts_days peer_user peer_host peer_port peer_name peer_ok)
+CFG_KEYS=(sync_dir peer_dir claude_dirs sync_claude conflicts_days peer_user peer_host peer_port peer_name peer_ok)
 declare -A CFG=()
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
@@ -264,7 +326,12 @@ migrate_legacy() {
 
 load_config
 migrate_legacy
-CLAUDE_DIR="$(abs_path "${CFG[claude_dir]:-$HOME/.claude}")"
+# v1.3 y anteriores: un solo perfil en claude_dir.
+if [[ -z "${CFG[claude_dirs]:-}" && -n "${CFG[claude_dir]:-}" ]]; then
+  CFG[claude_dirs]="${CFG[claude_dir]}"; save_config
+fi
+parse_profiles "${CFG[claude_dirs]:-$HOME/.claude}"
+CLAUDE_DIRS=("${PROFILES_OUT[@]}")
 
 # El destino por comando se valida una sola vez, antes de resolver.
 CLI_HOST=""
@@ -297,6 +364,11 @@ resolve() {
   [[ -n "$SYNC_DIR" ]] || SRC_DIR=""
 
   case "${CFG[sync_claude]:-yes}" in no|n|false|0) SYNC_CLAUDE=0 ;; *) SYNC_CLAUDE=1 ;; esac
+  SRC_PROFILES="config"; [[ -n "${CFG[claude_dirs]:-}" ]] || SRC_PROFILES="predeterminado"
+  parse_profiles "${CFG[claude_dirs]:-$HOME/.claude}"
+  if [[ -n "$CLI_PROFILES" ]]; then parse_profiles "$CLI_PROFILES"; SRC_PROFILES="comando"; SYNC_CLAUDE=1; fi
+  CLAUDE_DIRS=("${PROFILES_OUT[@]}")
+  [[ ${#CLAUDE_DIRS[@]} -gt 0 ]] || SYNC_CLAUDE=0
 
   KEEP_DAYS="${CFG[conflicts_days]:-$DEFAULT_KEEP_DAYS}"; SRC_DAYS="config"
   [[ -n "${CFG[conflicts_days]:-}" ]] || SRC_DAYS="predeterminado"
@@ -308,7 +380,8 @@ resolve() {
   else
     REMOTE_DIR="$(remote_path "$SYNC_DIR")"; SRC_RDIR="misma ruta"
   fi
-  REMOTE_CLAUDE="$(remote_path "$CLAUDE_DIR")"
+  REMOTE_CLAUDE=()
+  local c; for c in "${CLAUDE_DIRS[@]}"; do REMOTE_CLAUDE+=("$(remote_path "$c")"); done
 
   PEER_USER="${CFG[peer_user]:-$ME_USER}"; SRC_USER="config"
   [[ -n "${CFG[peer_user]:-}" ]] || SRC_USER="usuario actual"
@@ -358,8 +431,12 @@ print_config() {
   row "directorio"    "${dir_txt:-(sin configurar)}" "$SRC_DIR"
   [[ -n "$SYNC_DIR" ]] && row "  en el otro"  "$(show_remote "$REMOTE_DIR")" "$SRC_RDIR"
   if [[ $SYNC_CLAUDE -eq 1 ]]; then
-    row "Claude Code" "$(tilde "$CLAUDE_DIR")" "se sincroniza"
-    row "  en el otro" "$(show_remote "$REMOTE_CLAUDE")"
+    local i lbl="perfiles Claude"
+    for i in "${!CLAUDE_DIRS[@]}"; do
+      row "$lbl" "$(tilde "${CLAUDE_DIRS[$i]}")" "$([[ $i -eq 0 ]] && echo "$SRC_PROFILES")"
+      lbl=""
+    done
+    row "  en el otro" "misma ruta por perfil; nunca entre perfiles"
   else
     row "Claude Code" "no se sincroniza" "config"
   fi
@@ -412,8 +489,25 @@ run_init() {
     echo "  ${C_R}usuario invalido${C_0}"
   done
 
-  case "${CFG[sync_claude]:-yes}" in no|n|false|0) def_c="n" ;; *) def_c="s" ;; esac
-  ask c "Sincronizar tambien la config y sesiones de Claude Code ($(tilde "$CLAUDE_DIR"))? [s/n]:" "$def_c"
+  # Perfiles: lo configurado, o lo que se detecte. Vacio = no sincronizar Claude.
+  local x
+  if [[ -n "$CLI_PROFILES" ]]; then def_c="$CLI_PROFILES"
+  elif [[ "${CFG[sync_claude]:-yes}" =~ ^(no|n|false|0)$ ]]; then def_c=""
+  elif [[ -n "${CFG[claude_dirs]:-}" ]]; then
+    def_c=""; for x in "${CLAUDE_DIRS[@]}"; do def_c+="${def_c:+:}$(tilde "$x")"; done
+  else def_c="$(detect_profiles)"
+  fi
+  echo "  ${C_D}Perfiles de Claude Code (uno por cuenta): cada uno se sincroniza solo con la misma carpeta del otro equipo.${C_0}"
+  while :; do
+    ask c "Perfiles a sincronizar, separados por ':' (vacio = ninguno):" "$def_c"
+    parse_profiles "$c"
+    CLAUDE_DIRS=("${PROFILES_OUT[@]}")
+    ( for x in "${CLAUDE_DIRS[@]}"; do
+        check_profile "$x"
+        [[ "$d" == "$x" || "$d/" == "$x/"* || "$x/" == "$d/"* ]] \
+          && die "'$(tilde "$x")' se superpone con el directorio a sincronizar"
+      done; true ) && break
+  done
 
   local k
   while :; do
@@ -427,13 +521,18 @@ run_init() {
   CFG[peer_user]="$u"
   [[ "$T_HOST" == "${CFG[peer_host]:-}" && -z "$T_PORT" ]] || CFG[peer_port]="${T_PORT:-22}"
   CFG[peer_host]="$T_HOST"
-  [[ "$c" =~ ^[sSyY] ]] && CFG[sync_claude]="yes" || CFG[sync_claude]="no"
+  if [[ ${#CLAUDE_DIRS[@]} -gt 0 ]]; then
+    CFG[sync_claude]="yes"; CFG[claude_dirs]=""
+    for x in "${CLAUDE_DIRS[@]}"; do CFG[claude_dirs]+="${CFG[claude_dirs]:+:}$x"; done
+  else
+    CFG[sync_claude]="no"
+  fi
   CFG[conflicts_days]="$((10#$k))"
   save_config
   ok "guardado en $(tilde "$CONFIG_FILE")"
   echo
   # Lo que vino por comando ya quedo incorporado.
-  CLI_DIR=""; CLI_HOST=""; CLI_PORT=""; CLI_USER=""; CLI_DAYS=""
+  CLI_DIR=""; CLI_HOST=""; CLI_PORT=""; CLI_USER=""; CLI_DAYS=""; CLI_PROFILES=""
   DRY_RUN=1
 }
 
@@ -463,7 +562,9 @@ fi
 [[ $SYNC_CLAUDE -eq 1 ]] || DO_CLAUDE=0
 
 check_sync_dir "$SYNC_DIR"
-[[ $DO_CLAUDE -eq 0 || -d "$CLAUDE_DIR" ]] || die "no existe $CLAUDE_DIR"
+if [[ $DO_CLAUDE -eq 1 ]]; then
+  for c in "${CLAUDE_DIRS[@]}"; do check_profile "$c"; done
+fi
 
 PEER="${PEER_USER}@${PEER_SSH_HOST}"
 SSH_OPTS=(-p "$PEER_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
@@ -492,14 +593,16 @@ echo NOW=$(date +%s)
 pgrep -x claude >/dev/null 2>&1 && echo CLAUDE=run || echo CLAUDE=idle
 [ -f "$HOME/.claude-sync/lock.remote" ] && echo LOCK=yes || echo LOCK=no
 [ -d '"$(q_remote "$REMOTE_DIR")"' ] && echo RDIR=yes || echo RDIR=no
-[ -d '"$(q_remote "$REMOTE_CLAUDE")"' ] && echo RCLAUDE=yes || echo RCLAUDE=no' 2>&1)" || {
+'"$(for i in "${!REMOTE_CLAUDE[@]}"; do printf '[ -d %s ] && echo RCL_%s=yes || echo RCL_%s=no\n' "$(q_remote "${REMOTE_CLAUDE[$i]}")" "$i" "$i"; done)" 2>&1)" || {
   echo "$REMOTE_PROBE" >&2
   die "no se pudo conectar a $PEER (puerto $PEER_SSH_PORT). Verifica que el equipo este encendido, el sshd escuchando y tu clave SSH autorizada alla (ssh-copy-id -p $PEER_SSH_PORT $PEER)."
 }
-R_HOST=""; R_RHOME=""; R_RSYNC=no; R_PY=no; R_NOW=0; R_CLAUDE=idle; R_LOCK=no; R_RDIR=no; R_RCLAUDE=no
+R_HOST=""; R_RHOME=""; R_RSYNC=no; R_PY=no; R_NOW=0; R_CLAUDE=idle; R_LOCK=no; R_RDIR=no
+declare -A R_RCL=()
 while IFS='=' read -r k v; do
   case "$k" in
-    HOST|RHOME|RSYNC|PY|NOW|CLAUDE|LOCK|RDIR|RCLAUDE) printf -v "R_$k" '%s' "$v" ;;
+    HOST|RHOME|RSYNC|PY|NOW|CLAUDE|LOCK|RDIR) printf -v "R_$k" '%s' "$v" ;;
+    RCL_[0-9]*) R_RCL[${k#RCL_}]="$v" ;;
   esac
 done <<< "$REMOTE_PROBE"
 
@@ -537,6 +640,12 @@ elif [[ -z "$LAST_NAME" ]]; then
   ok "equipo '$REMOTE_NAME' registrado; las proximas corridas verifican que sea el mismo"
 fi
 [[ "$SYNC_DIR" != "${CFG[sync_dir]:-}" ]] && ok "directorio recordado: $(tilde "$SYNC_DIR")"
+if [[ -n "$CLI_PROFILES" ]]; then
+  _p=""; for c in "${CLAUDE_DIRS[@]}"; do _p+="${_p:+:}$c"; done
+  [[ "$_p" != "${CFG[claude_dirs]:-}" ]] \
+    && ok "perfiles recordados: $(for c in "${CLAUDE_DIRS[@]}"; do printf '%s ' "$(tilde "$c")"; done)"
+  CFG[claude_dirs]="$_p"; CFG[sync_claude]="yes"
+fi
 CFG[sync_dir]="$SYNC_DIR"
 CFG[peer_user]="$PEER_USER"
 CFG[peer_host]="$PEER_SSH_HOST"
@@ -645,9 +754,12 @@ run_rsync() {
 }
 
 # sync_pair <titulo> <ruta-local> <ruta-remota> <exclusiones> <existe-en-remoto yes|no>
+# Los respaldos de cada par van a conflicts/<fecha>/<nombre-de-la-carpeta>/,
+# para que dos perfiles con archivos homonimos (settings.json) no se pisen.
 sync_pair() {
   local title="$1" local_path="$2" remote_path="$3" excludes="$4" exists="$5"
-  local do_pull=$DO_PULL
+  local do_pull=$DO_PULL bk
+  bk="$(basename -- "$local_path")"
   say "$title"
   if [[ "$exists" != "yes" ]]; then
     if [[ $DRY_RUN -eq 1 ]]; then
@@ -660,11 +772,11 @@ sync_pair() {
     fi
   fi
   if [[ $DO_PUSH -eq 1 ]]; then
-    run_rsync "subida  ->$PEER_LABEL" "$local_path/" "$PEER:$remote_path/" "$excludes" "$R_RHOME/.claude-sync/conflicts/$TS" \
+    run_rsync "subida  ->$PEER_LABEL" "$local_path/" "$PEER:$remote_path/" "$excludes" "$R_RHOME/.claude-sync/conflicts/$TS/$bk" \
       && TOTAL_UP=$((TOTAL_UP + RSYNC_COUNT))
   fi
   if [[ $do_pull -eq 1 ]]; then
-    run_rsync "bajada  <-$PEER_LABEL" "$PEER:$remote_path/" "$local_path/" "$excludes" "$STATE_DIR/conflicts/$TS" \
+    run_rsync "bajada  <-$PEER_LABEL" "$PEER:$remote_path/" "$local_path/" "$excludes" "$STATE_DIR/conflicts/$TS/$bk" \
       && TOTAL_DOWN=$((TOTAL_DOWN + RSYNC_COUNT))
   fi
 }
@@ -674,46 +786,54 @@ if [[ $DO_PROJECTS -eq 1 ]]; then
 fi
 
 if [[ $DO_CLAUDE -eq 1 ]]; then
-  sync_pair "Claude Code (config + sesiones)" "$CLAUDE_DIR" "$REMOTE_CLAUDE" "$EXCL_CLAUDE" "$R_RCLAUDE"
+  for i in "${!CLAUDE_DIRS[@]}"; do
+    sync_pair "Claude Code $(tilde "${CLAUDE_DIRS[$i]}")" "${CLAUDE_DIRS[$i]}" "${REMOTE_CLAUDE[$i]}" \
+      "$EXCL_CLAUDE" "${R_RCL[$i]:-no}"
+  done
 fi
 
 # --------------------------------------------------------- servidores MCP --
-# ~/.claude.json NO se sincroniza entero: mezcla config con estado propio de
-# cada maquina (machineID, onboarding, caches) y Claude lo reescribe todo el
-# tiempo. Solo se compara la clave mcpServers y se reporta la diferencia.
-if [[ $DO_CLAUDE -eq 1 ]]; then
-  say "Servidores MCP"
-  if ! command -v python3 >/dev/null || [[ "$R_PY" != "ok" ]]; then
-    warn "se necesita python3 en ambos equipos para compararlos; se omite"
-  else
-  LOCAL_MCP="$(python3 -c '
-import json,sys
+# El .claude.json de cada perfil NO se sincroniza: mezcla config con estado
+# propio de cada maquina (machineID, onboarding, caches) y Claude lo reescribe
+# todo el tiempo. Solo se compara la clave mcpServers, perfil por perfil, y se
+# reporta la diferencia con el comando exacto para igualarla.
+MCP_PY='
+import json, sys
 try:
-    d=json.load(open(sys.argv[1]))
+    d = json.load(open(sys.argv[1]))
 except Exception:
     print("{}"); sys.exit()
-print(json.dumps(d.get("mcpServers",{}),sort_keys=True))' "$HOME/.claude.json" 2>/dev/null || echo '{}')"
-  REMOTE_MCP="$(rsh 'python3 -c "
-import json,os,sys
-p=os.path.expanduser(\"~/.claude.json\")
-try:
-    d=json.load(open(p))
-except Exception:
-    print(\"{}\"); sys.exit()
-print(json.dumps(d.get(\"mcpServers\",{}),sort_keys=True))"' 2>/dev/null || echo '{}')"
+print(json.dumps(d.get("mcpServers", {}), sort_keys=True))'
 
-  if [[ "$LOCAL_MCP" == "$REMOTE_MCP" ]]; then
-    ok "identicos en ambos equipos"
+if [[ $DO_CLAUDE -eq 1 ]]; then
+  if ! command -v python3 >/dev/null || [[ "$R_PY" != "ok" ]]; then
+    say "Servidores MCP"
+    warn "se necesita python3 en ambos equipos para compararlos; se omite"
   else
-    python3 - "$LOCAL_MCP" "$REMOTE_MCP" "$ME" "$PEER_LABEL" <<'PYEOF'
+    MCP_DIFF=0
+    for i in "${!CLAUDE_DIRS[@]}"; do
+      c="${CLAUDE_DIRS[$i]}"
+      say "Servidores MCP  ${C_D}$(tilde "$c")${C_0}"
+      if [[ "${R_RCL[$i]:-no}" != "yes" && $DRY_RUN -eq 1 ]]; then
+        echo "  ${C_D}--   el perfil todavia no existe en $PEER_LABEL${C_0}"; continue
+      fi
+      LOCAL_MCP="$(python3 -c "$MCP_PY" "$(mcp_json_for "$c")" 2>/dev/null || echo '{}')"
+      # El comando remoto corre en el HOME del otro equipo: la ruta relativa sirve.
+      REMOTE_MCP="$(printf '%s\n' "$MCP_PY" | rsh "python3 - $(printf '%q' "$(mcp_json_for "${REMOTE_CLAUDE[$i]}")")" 2>/dev/null || echo '{}')"
+
+      if [[ "$LOCAL_MCP" == "$REMOTE_MCP" ]]; then
+        ok "identicos en ambos equipos ($(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$LOCAL_MCP"))"
+      else
+        MCP_DIFF=1
+        python3 - "$LOCAL_MCP" "$REMOTE_MCP" "$ME" "$PEER_LABEL" "$(claude_cmd_for "$c")" <<'PYEOF'
 import json, sys
 loc  = json.loads(sys.argv[1]); rem = json.loads(sys.argv[2])
-me, peer = sys.argv[3], sys.argv[4]
+me, peer, cmd = sys.argv[3], sys.argv[4], sys.argv[5]
 def report(missing, src, dst, srcdata):
     for name in sorted(missing):
         print(f"  \033[33mdif\033[0m  '{name}' esta en {src} pero no en {dst}")
         print(f"       para copiarlo, corre EN {dst}:")
-        print(f"       claude mcp add-json {name} '{json.dumps(srcdata[name])}' --scope user")
+        print(f"       {cmd} mcp add-json {name} '{json.dumps(srcdata[name])}' --scope user")
 report(set(loc) - set(rem), me,   peer, loc)
 report(set(rem) - set(loc), peer, me,   rem)
 for name in sorted(set(loc) & set(rem)):
@@ -722,8 +842,9 @@ for name in sorted(set(loc) & set(rem)):
         print(f"       {me}:   {json.dumps(loc[name])}")
         print(f"       {peer}: {json.dumps(rem[name])}")
 PYEOF
-    warn "los MCP no se aplican solos a proposito: editarlos mientras Claude corre se pierde"
-  fi
+      fi
+    done
+    [[ $MCP_DIFF -eq 0 ]] || warn "los MCP no se aplican solos a proposito: editarlos mientras Claude corre se pierde"
   fi
 fi
 

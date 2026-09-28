@@ -46,7 +46,8 @@ El asistente pregunta:
 1. **Directorio a sincronizar**: propone `~/Projects` si existe.
 2. **IP del otro equipo**: `IP` o `IP:PUERTO`.
 3. **Usuario SSH** en el otro equipo: por defecto, el actual.
-4. Si también se sincroniza **Claude Code** (`~/.claude`).
+4. Qué **perfiles de Claude Code** se sincronizan: detecta `~/.claude` y
+   cualquier `~/.claude-*` con configuración de Claude (ver *Varias cuentas*).
 5. Cuántos **días se conservan los respaldos** de archivos sobrescritos.
 
 Guarda las respuestas y termina con una **simulación** de la primera
@@ -99,11 +100,12 @@ claude-sync 192.168.1.35  # el otro equipo cambió de IP (queda recordada)
 | `-p`, `--port` | Puerto SSH del otro equipo |
 | `-u`, `--user` | Usuario SSH del otro equipo |
 | `--keep-days DIAS` | Días que se conservan los respaldos (`0` = siempre); queda recordado |
+| `--profiles LISTA` | Perfiles de Claude, separados por `:` (queda recordado) |
 | `--forget` | Olvida el equipo recordado |
 | `-n`, `--dry-run` | Muestra la configuración y simula, no escribe |
 | `-v`, `--verbose` | Lista archivo por archivo |
 | `--projects` | Solo el directorio configurado |
-| `--claude` | Solo `~/.claude` |
+| `--claude` | Solo los perfiles de Claude Code |
 | `--push` / `--pull` | Un solo sentido |
 | `-y`, `--yes` | Sin preguntas (para cron) |
 
@@ -117,7 +119,7 @@ Vive en `~/.claude-sync/config`, un archivo `clave=valor` que el script lee
 | `sync_dir` | Directorio a sincronizar (ruta absoluta) | — (obligatorio) |
 | `peer_dir` | Ruta en el otro equipo, si no es la misma | la misma ruta |
 | `sync_claude` | `yes` / `no` | `yes` |
-| `claude_dir` | Directorio de Claude Code | `~/.claude` |
+| `claude_dirs` | Perfiles de Claude Code, separados por `:` | `~/.claude` |
 | `conflicts_days` | Días que se conservan los respaldos (`0` = para siempre) | `30` |
 | `peer_user` | Usuario SSH en el otro equipo | usuario actual |
 | `peer_host`, `peer_port` | Último destino que funcionó | — |
@@ -139,6 +141,66 @@ superponga con `~/.claude` o `~/.claude-sync`.
 en `~/.claude-sync/peer` y `~/Projects` fijo) se migra sola la primera vez;
 los originales quedan como `*.v1`. En un equipo sin nada recordado, la primera
 ejecución abre el asistente.
+
+## Varias cuentas de Claude Code (perfiles)
+
+Claude Code guarda todo (login, sesiones, ajustes) en una carpeta: `~/.claude`
+por defecto, u otra si se define `CLAUDE_CONFIG_DIR`. Con una carpeta por
+cuenta se pueden usar dos cuentas a la vez sin que se mezclen, por ejemplo
+personal y trabajo:
+
+```bash
+# en ~/.bashrc o ~/.zshrc
+claude()      { env -u CLAUDE_CONFIG_DIR claude "$@"; }                    # personal: ~/.claude
+claude-work() { CLAUDE_CONFIG_DIR="$HOME/.claude-work" command claude "$@"; }  # trabajo
+```
+
+⚠️ Para el perfil por defecto hay que **quitar** la variable, no apuntarla a
+`~/.claude`: si está definida, Claude Code guarda `.claude.json` dentro de la
+carpeta en vez de en `~/.claude.json`, y el perfil arranca como uno nuevo.
+
+claude-sync sincroniza **cada perfil solo con la misma carpeta del otro
+equipo, nunca entre perfiles**:
+
+```bash
+claude-sync --profiles '~/.claude:~/.claude-work' -n
+```
+
+```
+                 este equipo                   otro equipo
+personal     ~/.claude        <------>     ~/.claude
+trabajo      ~/.claude-work   <------>     ~/.claude-work
+```
+
+- El login (`.credentials.json`) y `.claude.json` no viajan: se hace
+  `/login` una vez por perfil en cada equipo.
+- Los MCP se comparan perfil por perfil; el comando sugerido ya incluye el
+  `CLAUDE_CONFIG_DIR` que corresponde.
+- Los plugins, skills y políticas que claude.ai baja para cada cuenta
+  (`plugins/`, `skills/synced/`, `policy-limits.json`) tampoco viajan: cada
+  equipo los descarga al hacer login.
+
+### Compartir skills, agents y MCP entre perfiles
+
+No se copia de un perfil al otro: se arma **una fuente común** que los dos
+perfiles usan. Lo más simple es un plugin de Claude Code dentro del directorio
+sincronizado, enlazado desde el `skills/` de cada perfil:
+
+```bash
+claude plugin init claude-shared            # crea la estructura
+mv ~/.claude/skills/claude-shared ~/Projects/claude-shared
+ln -s ../../Projects/claude-shared ~/.claude/skills/claude-shared
+ln -s ../../Projects/claude-shared ~/.claude-work/skills/claude-shared
+```
+
+Claude Code carga como plugin cualquier carpeta de `skills/` que tenga
+`.claude-plugin/plugin.json` (`claude plugin list` lo muestra como
+`claude-shared@skills-dir`). Lo que se agrega ahí aparece en los dos perfiles y
+viaja entre equipos con el directorio. Usá enlaces **relativos**, así
+funcionan aunque el usuario se llame distinto en cada equipo.
+
+Los MCP que dan acceso a datos de una sola cuenta (por ejemplo, sistemas de la
+empresa) conviene definirlos solo en ese perfil.
 
 ## IP del otro equipo y validación de identidad
 
@@ -187,7 +249,7 @@ de contenido: la unidad de resolución es el archivo entero.
 (`exclude-projects.txt`): `node_modules/`, `.venv/`, `__pycache__/`, `dist/`,
 `build/`, `.git/`, temporales.
 
-**`~/.claude`**, solo la parte que es tu entorno de trabajo
+**Cada perfil de Claude** (`~/.claude` y los que se agreguen), solo la parte que es tu entorno de trabajo
 (`exclude-claude.txt`):
 
 | Se sincroniza | Por qué |
@@ -203,7 +265,8 @@ de contenido: la unidad de resolución es el archivo entero.
 | `history.jsonl` | Ambos equipos le hacen append; "gana el más nuevo" perdería entradas |
 | `sessions/` `session-env/` `shell-snapshots/` `tasks/` | Estado de la sesión en curso |
 | `cache/` `image-cache/` `paste-cache/` `file-history/` `downloads/` `backups/` | Regenerable |
-| `plugins/` | Instalaciones locales atadas a `~/.claude.json` |
+| `plugins/` `skills/synced/` | Instalaciones locales, o lo que claude.ai baja para cada cuenta |
+| `.claude.json` `state/` `policy-limits.json` `remote-settings.json` | Estado propio del equipo y de la cuenta (dentro del perfil cuando se usa `CLAUDE_CONFIG_DIR`) |
 
 Para personalizar las exclusiones sin tocar el repo, copiá el archivo a
 `~/.claude-sync/exclude-projects.txt` o `~/.claude-sync/exclude-claude.txt`:

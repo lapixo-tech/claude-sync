@@ -17,6 +17,13 @@
 .credentials.json
 
 # --- estado propio de la maquina o de la sesion en curso ---
+# .claude.json: en ~/.claude vive afuera (~/.claude.json), pero en un perfil
+# con CLAUDE_CONFIG_DIR se guarda ADENTRO de la carpeta. Tiene machineID,
+# cuenta logueada y MCP propios de cada equipo: nunca se copia.
+/.claude.json
+/.claude.json.backup*
+/state/
+/mcp-needs-auth-cache.json
 /sessions/
 /session-env/
 /shell-snapshots/
@@ -43,6 +50,12 @@
 # --- plugins: instalaciones locales atadas a ~/.claude.json ---
 # Se manejan mejor reinstalandolos en cada equipo.
 /plugins/
+
+# --- lo que claude.ai baja para cada cuenta (plugins y skills de la
+# organizacion, politicas): cada equipo lo descarga solo al hacer login.
+/skills/synced/
+/policy-limits.json*
+/remote-settings.json
 
 # --- temporales ---
 *.lock
