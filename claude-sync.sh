@@ -25,7 +25,7 @@
 #
 set -uo pipefail
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 
 # Los archivos de exclusion viven al lado del script REAL. Como se invoca por
 # el symlink ~/.local/bin/claude-sync, hay que resolverlo antes de sacar el
@@ -260,6 +260,22 @@ claude_cmd_for() {
   [[ "$1" == "$HOME/.claude" ]] && echo "claude" || echo "CLAUDE_CONFIG_DIR=$(tilde "$1") claude"
 }
 
+# Cuenta logueada en cada perfil: una linea por .claude.json recibido, con el
+# email o "-" si no hay login. Corre igual local y remoto (python3).
+ACCOUNT_PY='
+import json, sys
+for p in sys.argv[1:]:
+    try:
+        a = json.load(open(p)).get("oauthAccount") or {}
+    except Exception:
+        a = {}
+    print(a.get("emailAddress") or "-")'
+account_of() {  # account_of <perfil-local>
+  local a=""
+  command -v python3 >/dev/null && a="$(python3 -c "$ACCOUNT_PY" "$(mcp_json_for "$1")" 2>/dev/null)"
+  [[ -n "$a" && "$a" != "-" ]] && echo "$a" || echo "sin login"
+}
+
 # ------------------------------------------------------------ configuracion --
 # ~/.claude-sync/config es clave=valor. Se lee con un parser propio (no con
 # source) para que un valor raro nunca se ejecute. Es estado de cada equipo:
@@ -433,7 +449,8 @@ print_config() {
   if [[ $SYNC_CLAUDE -eq 1 ]]; then
     local i lbl="perfiles Claude"
     for i in "${!CLAUDE_DIRS[@]}"; do
-      row "$lbl" "$(tilde "${CLAUDE_DIRS[$i]}")" "$([[ $i -eq 0 ]] && echo "$SRC_PROFILES")"
+      row "$lbl" "$(printf '%-16s %s' "$(tilde "${CLAUDE_DIRS[$i]}")" "$(account_of "${CLAUDE_DIRS[$i]}")")" \
+        "$([[ $i -eq 0 ]] && echo "$SRC_PROFILES")"
       lbl=""
     done
     row "  en el otro" "misma ruta por perfil; nunca entre perfiles"
@@ -669,6 +686,47 @@ fi
 
 [[ "$R_LOCK" == "no" ]] || die "hay otra sincronizacion corriendo en $PEER_LABEL. Si quedo colgada, borra ~/.claude-sync/lock.remote alla."
 
+# ------------------------------------------------------- que se sincroniza --
+# Resumen de lo que va a viajar, con la cuenta logueada en cada perfil de cada
+# lado: permite ver de un vistazo que cada perfil es la misma cuenta en los dos
+# equipos (y detectar un /login pendiente o hecho con la cuenta equivocada).
+declare -a ACCT_LOCAL=() ACCT_REMOTE=()
+if [[ $DO_CLAUDE -eq 1 ]]; then
+  for i in "${!CLAUDE_DIRS[@]}"; do ACCT_LOCAL[$i]="$(account_of "${CLAUDE_DIRS[$i]}")"; done
+  if [[ "$R_PY" == "ok" ]]; then
+    _args=""; for i in "${!REMOTE_CLAUDE[@]}"; do _args+=" $(printf '%q' "$(mcp_json_for "${REMOTE_CLAUDE[$i]}")")"; done
+    mapfile -t _r < <(printf '%s\n' "$ACCOUNT_PY" | rsh "python3 -$_args" 2>/dev/null)
+    for i in "${!REMOTE_CLAUDE[@]}"; do
+      if [[ "${R_RCL[$i]:-no}" != "yes" ]]; then ACCT_REMOTE[$i]="todavia no existe"
+      elif [[ -n "${_r[$i]:-}" && "${_r[$i]}" != "-" ]]; then ACCT_REMOTE[$i]="${_r[$i]}"
+      else ACCT_REMOTE[$i]="sin login"
+      fi
+    done
+  fi
+fi
+
+say "Que se sincroniza"
+qrow() { printf "  %-14s %-18s %-30s %s\n" "$1" "$2" "$3" "$4"; }
+echo "${C_D}$(qrow "" "" "cuenta en $ME" "cuenta en $PEER_LABEL")${C_0}"
+if [[ $DO_PROJECTS -eq 1 ]]; then qrow "directorio" "$(tilde "$SYNC_DIR")" "" ""
+else echo "${C_D}$(qrow "directorio" "$(tilde "$SYNC_DIR")" "(se omite en esta corrida)" "")${C_0}"
+fi
+if [[ $DO_CLAUDE -eq 1 ]]; then
+  for i in "${!CLAUDE_DIRS[@]}"; do
+    qrow "perfil Claude" "$(tilde "${CLAUDE_DIRS[$i]}")" "${ACCT_LOCAL[$i]}" "${ACCT_REMOTE[$i]:-?}"
+  done
+  for i in "${!CLAUDE_DIRS[@]}"; do
+    l="${ACCT_LOCAL[$i]}"; r="${ACCT_REMOTE[$i]:-}"
+    if [[ "$l" == *@* && "$r" == *@* && "$l" != "$r" ]]; then
+      warn "$(tilde "${CLAUDE_DIRS[$i]}") tiene cuentas distintas en cada equipo ($l / $r): revisa el /login antes de seguir"
+    elif [[ "$r" == "sin login" ]]; then
+      echo "  ${C_D}--   en $PEER_LABEL falta /login en $(tilde "${CLAUDE_DIRS[$i]}"): las sesiones viajan igual${C_0}"
+    fi
+  done
+elif [[ $SYNC_CLAUDE -eq 1 ]]; then
+  echo "${C_D}$(qrow "perfiles Claude" "(se omiten en esta corrida)" "" "")${C_0}"
+fi
+
 # ----------------------------------------------------------------- locking --
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "ya hay un claude-sync corriendo en este equipo"
@@ -771,24 +829,28 @@ sync_pair() {
       ok "creado $(show_remote "$remote_path") en $PEER_LABEL"
     fi
   fi
+  local up="-" down="-"
   if [[ $DO_PUSH -eq 1 ]]; then
     run_rsync "subida  ->$PEER_LABEL" "$local_path/" "$PEER:$remote_path/" "$excludes" "$R_RHOME/.claude-sync/conflicts/$TS/$bk" \
-      && TOTAL_UP=$((TOTAL_UP + RSYNC_COUNT))
+      && { TOTAL_UP=$((TOTAL_UP + RSYNC_COUNT)); up=$RSYNC_COUNT; } || up="fallo"
   fi
   if [[ $do_pull -eq 1 ]]; then
     run_rsync "bajada  <-$PEER_LABEL" "$PEER:$remote_path/" "$local_path/" "$excludes" "$STATE_DIR/conflicts/$TS/$bk" \
-      && TOTAL_DOWN=$((TOTAL_DOWN + RSYNC_COUNT))
+      && { TOTAL_DOWN=$((TOTAL_DOWN + RSYNC_COUNT)); down=$RSYNC_COUNT; } || down="fallo"
   fi
+  SUMMARY+=("$(printf '  %-18s subida %-6s bajada %s' "$(tilde "$local_path")" "$up" "$down")")
 }
 
+SUMMARY=()
 if [[ $DO_PROJECTS -eq 1 ]]; then
   sync_pair "Directorio $(tilde "$SYNC_DIR")" "$SYNC_DIR" "$REMOTE_DIR" "$EXCL_DIR" "$R_RDIR"
 fi
 
 if [[ $DO_CLAUDE -eq 1 ]]; then
   for i in "${!CLAUDE_DIRS[@]}"; do
-    sync_pair "Claude Code $(tilde "${CLAUDE_DIRS[$i]}")" "${CLAUDE_DIRS[$i]}" "${REMOTE_CLAUDE[$i]}" \
-      "$EXCL_CLAUDE" "${R_RCL[$i]:-no}"
+    _acct="${ACCT_LOCAL[$i]:-}"; [[ "$_acct" == *@* ]] || _acct=""
+    sync_pair "Perfil Claude $(tilde "${CLAUDE_DIRS[$i]}")${_acct:+  ${C_D}($_acct)${C_0}}" \
+      "${CLAUDE_DIRS[$i]}" "${REMOTE_CLAUDE[$i]}" "$EXCL_CLAUDE" "${R_RCL[$i]:-no}"
   done
 fi
 
@@ -813,7 +875,8 @@ if [[ $DO_CLAUDE -eq 1 ]]; then
     MCP_DIFF=0
     for i in "${!CLAUDE_DIRS[@]}"; do
       c="${CLAUDE_DIRS[$i]}"
-      say "Servidores MCP  ${C_D}$(tilde "$c")${C_0}"
+      _acct="${ACCT_LOCAL[$i]:-}"; [[ "$_acct" == *@* ]] || _acct=""
+      say "Servidores MCP  $(tilde "$c")${_acct:+  ${C_D}($_acct)${C_0}}"
       if [[ "${R_RCL[$i]:-no}" != "yes" && $DRY_RUN -eq 1 ]]; then
         echo "  ${C_D}--   el perfil todavia no existe en $PEER_LABEL${C_0}"; continue
       fi
@@ -902,6 +965,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
 else
   say "Listo: ${C_G}${TOTAL_UP}${C_0} subido(s), ${C_G}${TOTAL_DOWN}${C_0} bajado(s)"
 fi
+[[ ${#SUMMARY[@]} -eq 0 ]] || printf '%s\n' "${SUMMARY[@]}"
 CONFLICT_DIR="$STATE_DIR/conflicts/$TS"
 if [[ -d "$CONFLICT_DIR" ]]; then
   warn "se sobrescribieron archivos; las versiones previas quedaron en $CONFLICT_DIR"
