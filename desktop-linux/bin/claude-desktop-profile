@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#
+# claude-desktop-profile <perfil> [url]
+#
+# Abre la app de escritorio de Claude con un perfil propio:
+#   - carpeta de datos de la app:  ~/.config/Claude-<perfil>  (login, chats,
+#     MCP de la app, Cowork)
+#   - perfil de Claude Code:       ~/.claude-<perfil>  (pestana Code; las mismas
+#     sesiones que `CLAUDE_CONFIG_DIR=~/.claude-<perfil> claude` en la terminal)
+#
+# Varias apps con perfiles distintos pueden estar abiertas a la vez: la app solo
+# impide una segunda ventana con la MISMA carpeta de datos.
+set -euo pipefail
+
+name="${1:-}"
+[[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "uso: claude-desktop-profile <perfil> [url]" >&2; exit 2; }
+shift
+
+APP="${CLAUDE_DESKTOP_BIN:-$(command -v claude-desktop || true)}"
+[[ -x "$APP" ]] || { echo "no encuentro claude-desktop (defini CLAUDE_DESKTOP_BIN)" >&2; exit 1; }
+
+exec env CLAUDE_CONFIG_DIR="$HOME/.claude-$name" "$APP" \
+  --user-data-dir="$HOME/.config/Claude-$name" "$@"

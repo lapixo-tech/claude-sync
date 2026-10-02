@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#
+# La app de escritorio de Claude se vuelve a registrar como destino de los
+# enlaces claude:// al arrancar y en otros momentos (cuando regenera sus
+# entradas de menu). La unidad claude-url-router.path ejecuta esto cada vez que
+# cambia ~/.config/mimeapps.list, y deja otra vez al repartidor como destino.
+# Si ya lo es, no escribe nada (asi no se dispara a si mismo).
+cur="$(xdg-mime query default x-scheme-handler/claude 2>/dev/null)"
+[[ "$cur" == "claude-router.desktop" ]] && exit 0
+xdg-mime default claude-router.desktop x-scheme-handler/claude 2>/dev/null
+logger -t claude-url-router "destino de claude:// restaurado (era: ${cur:-ninguno})"

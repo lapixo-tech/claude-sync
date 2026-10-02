@@ -202,6 +202,12 @@ funcionan aunque el usuario se llame distinto en cada equipo.
 Los MCP que dan acceso a datos de una sola cuenta (por ejemplo, sistemas de la
 empresa) conviene definirlos solo en ese perfil.
 
+### La app de escritorio
+
+Para tener también la app de escritorio separada por perfil en Linux (una
+entrada en el menú por cuenta, las dos abiertas a la vez, y el login de cada
+una en su ventana), ver [`desktop-linux/`](desktop-linux/README.md).
+
 ## IP del otro equipo y validación de identidad
 
 La IP indicada por comando se usa y **queda recordada**; sin indicarla se usa
@@ -314,6 +320,7 @@ hacia el otro equipo) no hace falta nada de esto.
 | `exclude-claude.txt` | Qué ignorar de `~/.claude` |
 | `setup-wsl-ssh.sh` | Solo WSL2: sshd dentro de WSL |
 | `setup-windows-portproxy.ps1` | Solo WSL2: publicar ese sshd en la LAN |
+| `desktop-linux/` | Perfiles para la app de escritorio en Linux ([README](desktop-linux/README.md)) |
 
 Estado en runtime (propio de cada equipo, no se sincroniza):
 

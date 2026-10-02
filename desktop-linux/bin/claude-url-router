@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+#
+# claude-url-router <url>
+#
+# Destino del sistema para los enlaces claude:// (login, "abrir en la app",
+# accesos del menu). El navegador no elige la app: llama a xdg-open, que tiene
+# un unico destino; este script es ese destino y reparte segun que apps de
+# Claude estan abiertas:
+#
+#   ninguna             -> la app predeterminada (~/.config/Claude)
+#   una sola            -> esa
+#   varias              -> pregunta (zenity o kdialog)
+#
+# Los perfiles se reconocen por la carpeta de datos con que se abrio cada app
+# (--user-data-dir=~/.config/Claude-<perfil>, ver claude-desktop-profile).
+#
+# CLAUDE_ROUTER_DRY=1 muestra la decision sin abrir nada.
+set -uo pipefail
+
+url="${1:-}"
+APP="${CLAUDE_DESKTOP_BIN:-$(command -v claude-desktop || true)}"
+PROFILE_BIN="$(command -v claude-desktop-profile || echo "$(dirname "$0")/claude-desktop-profile")"
+DEFAULT="predeterminado"
+
+# Perfiles con la app abierta. Solo procesos principales: los hijos de
+# Electron llevan --type=.
+declare -A open=()
+while read -r _pid cmd; do
+  [[ "$cmd" == *"--type="* ]] && continue
+  if [[ "$cmd" =~ --user-data-dir=$HOME/\.config/Claude-([A-Za-z0-9_-]+)( |$) ]]; then
+    open[${BASH_REMATCH[1]}]=1
+  elif [[ "$cmd" != *"--user-data-dir="* ]]; then
+    open[$DEFAULT]=1
+  fi
+done < <(pgrep -af 'claude-desktop/claude-desktop( |$)' || true)
+
+choices=("${!open[@]}")
+if   [[ ${#choices[@]} -eq 0 ]]; then dest="$DEFAULT"
+elif [[ ${#choices[@]} -eq 1 ]]; then dest="${choices[0]}"
+elif [[ -n "${CLAUDE_ROUTER_DRY:-}" ]]; then dest="(preguntar: ${choices[*]})"
+else
+  what="este enlace"; [[ "$url" == claude://login/* ]] && what="este inicio de sesion"
+  mapfile -t sorted < <(printf '%s\n' "${choices[@]}" | sort)
+  if command -v zenity >/dev/null; then
+    dest="$(zenity --list --title="Claude" --width=360 --height=260 \
+      --text="Hay varias apps de Claude abiertas.\n¿En cual abro $what?" \
+      --column="Perfil" "${sorted[@]}" 2>/dev/null)"
+  elif command -v kdialog >/dev/null; then
+    args=(); for c in "${sorted[@]}"; do args+=("$c" "$c"); done
+    dest="$(kdialog --title Claude --menu "¿En cual abro $what?" "${args[@]}" 2>/dev/null)"
+  else
+    dest="$DEFAULT"
+    command -v notify-send >/dev/null && notify-send Claude "Varias apps abiertas: abro el enlace en la predeterminada"
+  fi
+  [[ -n "$dest" ]] || exit 0   # cancelado
+fi
+
+if [[ -n "${CLAUDE_ROUTER_DRY:-}" ]]; then
+  echo "abiertas: ${choices[*]:-ninguna} -> $dest"; exit 0
+fi
+
+if [[ "$dest" == "$DEFAULT" ]]; then
+  exec "$APP" ${url:+"$url"}
+else
+  exec "$PROFILE_BIN" "$dest" ${url:+"$url"}
+fi
